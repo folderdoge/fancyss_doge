@@ -1818,7 +1818,8 @@ function collect_node_reference_delete_impact(nodeId) {
 		current: get_saved_current_node_id() == nodeId,
 		shuntDefault: false,
 		shuntRuleCount: 0,
-		splitRules: []
+		splitRules: [],
+		wgVia: []
 	};
 	if (!nodeId) {
 		return impact;
@@ -1848,6 +1849,13 @@ function collect_node_reference_delete_impact(nodeId) {
 				var rh = match_split_action_node(act, nodeId);
 				if (rh) impact.splitRules.push({m: sm, r: sr, role: rh.role, oldAction: act, newAction: rh.newAction});
 			}
+		}
+	}
+	// FORK doge.14.x：经由此节点的 WG 线路（不自动改写，删除后该线路断开）
+	if (typeof split_v2_wg_line_ids === 'function') {
+		var _wids = split_v2_wg_line_ids();
+		for (var wi = 0; wi < _wids.length; wi++) {
+			if (String(db_ss['ss_wg_line_' + _wids[wi] + '_via'] || '') === nodeId) impact.wgVia.push(_wids[wi]);
 		}
 	}
 	return impact;
@@ -1883,6 +1891,11 @@ function show_deleted_node_reference_notice(nodeName, impact, nextCurrentId) {
 		if (frontHits > 0) {
 			lines.push("分流配置中有 " + frontHits + " 处「前置引用」原本指向【" + nodeName + "】，已自动降级为「直连落地节点」(proxy_chain -> proxy_node)。");
 		}
+	}
+	if (impact.wgVia && impact.wgVia.length > 0) {
+		var wgLabels = [];
+		for (var wvi = 0; wvi < impact.wgVia.length; wvi++) wgLabels.push(split_v2_wg_line_label(impact.wgVia[wvi]));
+		lines.push("WG 线路【" + wgLabels.join("、") + "】经由【" + nodeName + "】，重启代理后这些线路将断开（流量丢弃，不会漏到宽带），请编辑线路重新选择经由节点。");
 	}
 	if (!lines.length) {
 		return;
@@ -6401,6 +6414,7 @@ function refresh_split_v2_panel() {
 	// 这里不再二次 decode（双重 decode = 空，导致 save() 把空覆盖 dbus）。仅在 conf2obj 未跑（极少见）时兜底。
 	render_split_mode_list();
 	render_split_rule_list();
+	render_split_wg_list();
 	render_split_default_mode_select();
 	refresh_split_status_only();
 }
@@ -6502,6 +6516,7 @@ function render_split_mode_list() {
 		var dnsMode = db_ss['ss_split_mode_' + m + '_dns_mode'] || 'split';
 		var ruleCount = db_ss['ss_split_mode_' + m + '_rule_count'] || '0';
 		var defAction = db_ss['ss_split_mode_' + m + '_default_action'] || '(unset)';
+		var ipl = db_ss['ss_split_mode_' + m + '_ip_layer'] == '1';
 		html += '<div class="split-card">';
 		html += '<div class="split-card-head"><div class="split-card-title"><span class="split-card-id">#' + split_v2_html_escape(id) + '</span><span class="split-card-name">' + split_v2_html_escape(name) + '</span>' + (builtin ? '<span class="split-badge-builtin">内置</span>' : '') + '</div>';
 		html += '<div class="split-card-actions"><a class="split-act" href="javascript:void(0);" onclick="split_v2_edit_mode(' + m + ');">✎ 编辑</a>';
@@ -6513,6 +6528,7 @@ function render_split_mode_list() {
 		html += '<span class="split-chip">规则 <b>' + split_v2_html_escape(ruleCount) + '</b></span>';
 		html += '<span class="split-chip ' + (udp ? 'on' : 'off') + '">UDP ' + (udp ? '转发' : '关') + '</span>';
 		html += '<span class="split-chip ' + (quic ? 'on' : 'off') + '">QUIC ' + (quic ? '屏蔽' : '放行') + '</span>';
+		if (ipl) html += '<span class="split-chip on" title="规则在 iptables 层判定，直连 / WG 线路不经代理程序（tcping 真实延迟）">IP 层分流</span>';
 		html += '</div></div>';
 	}
 	html += '</div>';
@@ -6582,6 +6598,7 @@ function split_v2_render_rule_card(r) {
 	html += '<div class="split-card">';
 	html += '<div class="split-card-head"><div class="split-card-title"><span class="split-card-id">#' + split_v2_html_escape(id) + '</span><span class="split-card-name">' + split_v2_html_escape(name) + '</span>' + (kind == 'port' ? '<span class="split-badge-kind port">端口</span>' : '<span class="split-badge-kind">IP 域名</span>') + (builtin ? '<span class="split-badge-builtin">内置</span>' : '') + '</div>';
 	html += '<div class="split-card-actions"><a class="split-act" href="javascript:void(0);" onclick="split_v2_edit_rule(' + r + ');">✎ 编辑</a>';
+	html += '<a class="split-act" href="javascript:void(0);" onclick="split_v2_download_rule(' + r + ');" title="下载规则内容（txt）">⇩ 下载</a>';
 	if (!builtin) { html += '<a class="split-act split-act-del" href="javascript:void(0);" onclick="split_v2_delete_rule(' + r + ');">✕ 删除</a>'; }
 	html += '</div></div>';
 	html += '<div class="split-chip-row">';
@@ -6836,8 +6853,15 @@ function split_v2_refresh_dbss(cb) {
 		success: function(data) {
 			if (!data || !data.result || !data.result[0]) { if (typeof cb === 'function') cb(false); return; }
 			var fresh = data.result[0];
+			// FORK doge.14.x: 后端已删除（或写成空值被 /_api/ss 省略）的 key 要从 db_ss 里同步移除，
+			// 否则删 Mode 平移槽位后，旧槽位残留的 ip_layer 等字段会被下次保存写回；WG 线路也按 key 是否存在枚举。
+			for (var ok in db_ss) {
+				if (Object.prototype.hasOwnProperty.call(db_ss, ok) && (ok.indexOf('ss_split_') === 0 || ok.indexOf('ss_wg_line_') === 0) && !Object.prototype.hasOwnProperty.call(fresh, ok)) {
+					delete db_ss[ok];
+				}
+			}
 			for (var k in fresh) {
-				if (Object.prototype.hasOwnProperty.call(fresh, k) && k.indexOf('ss_split_') === 0) {
+				if (Object.prototype.hasOwnProperty.call(fresh, k) && (k.indexOf('ss_split_') === 0 || k.indexOf('ss_wg_line_') === 0)) {
 					db_ss[k] = fresh[k];
 				}
 			}
@@ -6899,7 +6923,7 @@ function split_v2_rule_persist(op, ruleId, name, sourceUrl, updateHours, payload
 // 参数：
 //   op = 'create' | 'update' | 'delete'
 //   modeId = number（mode 的 ID，create 时由调用方先 split_v2_next_mode_id() 算出）
-//   modeFields = { name, builtin, udp_proxy, block_quic, apply_blackwhite, dns_mode, default_action, rules:[{rid,action},...] }
+//   modeFields = { name, builtin, udp_proxy, block_quic, apply_blackwhite, dns_mode, ip_layer, default_action, rules:[{rid,action},...] }
 //     delete 时 modeFields 可为 {}（后端不读 fields，只看 op + id）
 //   applyAfter = true 时 ssconfig.sh restart；false 仅写 dbus
 //   cb(ok, errmsg)
@@ -6922,6 +6946,7 @@ function split_v2_mode_persist(op, modeId, modeFields, applyAfter, cb) {
 		ss_split_mode_save_block_quic: modeFields.block_quic || '0',
 		ss_split_mode_save_apply_blackwhite: modeFields.apply_blackwhite || '1',
 		ss_split_mode_save_dns_mode: modeFields.dns_mode || 'split',
+		ss_split_mode_save_ip_layer: modeFields.ip_layer || '0',
 		ss_split_mode_save_default_action: modeFields.default_action || 'direct',
 		ss_split_mode_save_rule_count: String(rulesArr.length),
 		ss_split_mode_save_rules_b64: rulesB64
@@ -6953,6 +6978,7 @@ function split_v2_mode_persist(op, modeId, modeFields, applyAfter, cb) {
 								}
 								render_split_mode_list();
 								render_split_rule_list();
+								render_split_wg_list();
 								render_split_default_mode_select();
 								if (typeof cb === 'function') cb(true, '');
 							});
@@ -6967,6 +6993,317 @@ function split_v2_mode_persist(op, modeId, modeFields, applyAfter, cb) {
 		error: function() { if (typeof cb === 'function') cb(false, 'network error'); }
 	});
 }
+// ============ FORK doge.14.x: WG 线路（ss_wg_line_<id>_name / _conf）============
+function split_v2_wg_line_ids() {
+	var ids = [];
+	for (var k in db_ss) {
+		if (!Object.prototype.hasOwnProperty.call(db_ss, k)) continue;
+		var mm = /^ss_wg_line_(\d+)_conf$/.exec(k);
+		if (mm && db_ss[k]) ids.push(parseInt(mm[1], 10));
+	}
+	ids.sort(function(a, b) { return a - b; });
+	return ids;
+}
+
+function split_v2_wg_line_label(id) {
+	var n = db_ss['ss_wg_line_' + id + '_name'] || '';
+	return 'WG#' + id + (n ? ' ' + n : '');
+}
+
+// 哪些 Mode 用到了这条 WG 线路（兜底或规则动作），返回 Mode 名列表
+function split_v2_wg_line_usedby(id) {
+	var hits = [];
+	var want = 'wg:' + id;
+	var modeN = parseInt(db_ss['ss_split_mode_count'] || '0', 10);
+	for (var m = 1; m <= modeN; m++) {
+		var used = (db_ss['ss_split_mode_' + m + '_default_action'] === want);
+		var rN = parseInt(db_ss['ss_split_mode_' + m + '_rule_count'] || '0', 10);
+		for (var r = 1; r <= rN && !used; r++) {
+			if (db_ss['ss_split_mode_' + m + '_rule_' + r + '_action'] === want) used = true;
+		}
+		if (used) hits.push(db_ss['ss_split_mode_' + m + '_name'] || ('#' + (db_ss['ss_split_mode_' + m + '_id'] || m)));
+	}
+	return hits;
+}
+
+function render_split_wg_list() {
+	var $wrap = $('#split_wg_list_wrap');
+	if (!$wrap.length) return;
+	ensure_split_card_styles();
+	$('#split_wg_addslot').html('<div class="split-add-card" onclick="split_v2_new_wg_line();"><span class="split-add-plus">+</span> 添加 WG 线路</div>');
+	var ids = split_v2_wg_line_ids();
+	if (!ids.length) {
+		$wrap.html("<div class='split-empty'>暂无 WG 线路。添加后，可在 Mode 的规则动作 / 兜底动作里选择「WG 线路」。</div>");
+		return;
+	}
+	var html = '<div class="split-card-stack">';
+	for (var i = 0; i < ids.length; i++) {
+		var id = ids[i];
+		var name = db_ss['ss_wg_line_' + id + '_name'] || '(unnamed)';
+		var conf = split_v2_b64_decode(db_ss['ss_wg_line_' + id + '_conf'] || '');
+		var ep = (/^\s*Endpoint\s*=\s*(\S+)/mi.exec(conf) || [])[1] || '?';
+		var addr = $.trim((/^\s*Address\s*=\s*([^\r\n]+)/mi.exec(conf) || [])[1] || '?');
+		var users = split_v2_wg_line_usedby(id);
+		html += '<div class="split-card">';
+		html += '<div class="split-card-head"><div class="split-card-title"><span class="split-card-id">#' + id + '</span><span class="split-card-name">' + split_v2_html_escape(name) + '</span><span class="split-badge-kind">WireGuard</span></div>';
+		html += '<div class="split-card-actions"><a class="split-act" href="javascript:void(0);" onclick="split_v2_edit_wg_line(' + id + ');">✎ 编辑</a><a class="split-act split-act-del" href="javascript:void(0);" onclick="split_v2_delete_wg_line(' + id + ');">✕ 删除</a></div></div>';
+		html += '<div class="split-chip-row">';
+		html += '<span class="split-chip src" title="' + split_v2_html_escape(ep) + '">对端 ' + split_v2_html_escape(ep) + '</span>';
+		html += '<span class="split-chip src" title="' + split_v2_html_escape(addr) + '">地址 ' + split_v2_html_escape(addr) + '</span>';
+		var via = db_ss['ss_wg_line_' + id + '_via'] || '';
+		if (via) {
+			var vt = db_ss['ss_wg_line_' + id + '_via_target'] || '';
+			var viaLbl = split_v2_wg_via_label(via, vt ? vt.replace(/^.*:/, '') : split_v2_wg_conf_ep_port(conf));
+			html += '<span class="split-chip ' + (viaLbl.indexOf('⚠️') === 0 ? 'off' : 'on') + '" title="' + split_v2_html_escape(viaLbl) + '">经由 ' + split_v2_html_escape(viaLbl) + '</span>';
+		}
+		html += '<span class="split-chip ' + (users.length ? 'on' : 'off') + '" title="' + split_v2_html_escape(users.join('、')) + '">' + (users.length ? ('被 ' + users.length + ' 个 Mode 使用') : '未被使用') + '</span>';
+		html += '</div></div>';
+	}
+	html += '</div>';
+	$wrap.html(html);
+}
+
+// WG 线路持久化（→ ss_wg_line_save.sh，模式同 split_v2_rule_persist）
+function split_v2_wg_persist(op, id, name, confB64, via, viaTarget, cb) {
+	var fields = {
+		ss_wg_line_save_op: op,
+		ss_wg_line_save_id: (id == null) ? '' : String(id),
+		ss_wg_line_save_name: name || '',
+		ss_wg_line_save_conf_b64: confB64 || '',
+		ss_wg_line_save_via: via || '',
+		ss_wg_line_save_via_target: viaTarget || ''
+	};
+	var reqId = parseInt(Math.random() * 1e8);
+	$.ajax({
+		type: 'POST', cache: false, url: '/_api/',
+		data: JSON.stringify({"id": reqId, "method": "ss_wg_line_save.sh", "params":[], "fields": fields}),
+		dataType: 'json',
+		success: function() {
+			setTimeout(function() {
+				$.ajax({
+					type: 'GET', url: '/_api/ss', dataType: 'json', cache: false,
+					success: function(data) {
+						if (!data || !data.result || !data.result[0]) { if (typeof cb === 'function') cb(false, 'no response'); return; }
+						var fresh = data.result[0];
+						var r = fresh.ss_wg_line_save_result || '';
+						var err = fresh.ss_wg_line_save_error || '';
+						if (r === 'ok') {
+							split_v2_refresh_dbss(function() {
+								render_split_wg_list();
+								render_split_mode_list();
+								if (typeof cb === 'function') cb(true, '');
+							});
+						} else {
+							if (typeof cb === 'function') cb(false, err || 'unknown error');
+						}
+					},
+					error: function() { if (typeof cb === 'function') cb(false, 'polling failed'); }
+				});
+			}, 500);
+		},
+		error: function() { if (typeof cb === 'function') cb(false, 'network error'); }
+	});
+}
+
+var _wgDlgState = {id: null};
+
+function split_v2_new_wg_line() {
+	split_v2_open_wg_dialog(null, {name: 'WG 线路', conf: '', via: '', via_target: ''});
+}
+
+function split_v2_edit_wg_line(id) {
+	split_v2_open_wg_dialog(id, {
+		name: db_ss['ss_wg_line_' + id + '_name'] || '',
+		conf: split_v2_b64_decode(db_ss['ss_wg_line_' + id + '_conf'] || ''),
+		via: db_ss['ss_wg_line_' + id + '_via'] || '',
+		via_target: db_ss['ss_wg_line_' + id + '_via_target'] || ''
+	});
+}
+
+// 经由节点只列 VMess / VLESS / Trojan：它们的 UDP 装在 TCP 里传；SS / Hysteria2 的 UDP 仍以 UDP 发出，绕不开 UDP 限速
+function split_v2_wg_via_eligible(nodeId) {
+	var c = (typeof confs !== 'undefined') ? confs[nodeId] : null;
+	return !!(c && (c.type == '3' || c.type == '4' || c.type == '5'));
+}
+
+function split_v2_wg_via_main_id() {
+	return String((typeof get_saved_current_node_id === 'function') ? (get_saved_current_node_id() || '') : (db_ss['ssconf_basic_node'] || ''));
+}
+
+// 非主节点经由时，后端用 ss_split_node_outbound.sh 构建出站：只支持 tcp / ws / grpc 传输、none / tls 加密，
+// 不支持自定义 JSON / Trojan 插件；主节点则按完整配置连接（out_main）
+function split_v2_wg_via_buildable(c) {
+	if (c.type == '3') return c.v2ray_use_json != '1' && /^(tcp|ws|grpc)$/.test(c.v2ray_network || 'tcp');
+	if (c.type == '4') return c.xray_use_json != '1' && /^(tcp|ws|grpc)$/.test(c.xray_network || 'tcp') && /^(none|tls)$/.test(c.xray_network_security || 'none');
+	if (c.type == '5') return !c.trojan_plugin || c.trojan_plugin == 'none' || c.trojan_plugin == '0';
+	return false;
+}
+
+// 经由该节点时 xray 是否拒转 UDP 443（XTLS rejected UDP/443），口径同 ssconfig.sh 2b：
+// VLESS Vision 流控（主节点无加密且非 vless 或 encryption=none 时实际不带 flow）；VMess 主节点开 Mux
+function split_v2_wg_via_rejects_443(nodeId) {
+	var c = (typeof confs !== 'undefined') ? confs[nodeId] : null;
+	if (!c) return '';
+	var isMain = (String(nodeId) === split_v2_wg_via_main_id());
+	if (c.type == '4') {
+		var flow = String(c.xray_flow || '');
+		var sec = String(c.xray_network_security || 'none');
+		if (isMain && sec != 'tls' && sec != 'reality' && ((c.xray_prot || 'vless') != 'vless' || (c.xray_encryption || 'none') == 'none')) flow = '';
+		if (flow.indexOf('vision') >= 0 && flow !== 'xtls-rprx-vision-udp443') return 'VLESS Vision 流控';
+	}
+	if (c.type == '3' && isMain && c.v2ray_mux_enable == '1') return 'Mux 多路复用';
+	return '';
+}
+
+// 以「⚠️」开头表示该线路现在用不了或绕不开 UDP 限速（卡片 chip 标灰）；port = 落地 WG 端口（可省略）
+function split_v2_wg_via_label(nodeId, port) {
+	var c = (typeof confs !== 'undefined') ? confs[nodeId] : null;
+	if (!c) return '⚠️ 节点缺失 #' + nodeId;
+	var lbl = node_option_label(nodeId);
+	if (!split_v2_wg_via_eligible(nodeId)) return '⚠️ 不支持的节点类型 ' + lbl;
+	var bad443 = (String(port || '') === '443') ? split_v2_wg_via_rejects_443(nodeId) : '';
+	if (bad443) return '⚠️ ' + lbl + '（' + bad443 + '不转发 UDP 443）';
+	if (String(nodeId) === split_v2_wg_via_main_id()) {
+		var fid = String(db_ss['ssconf_basic_node_front'] || '');
+		var fc = (fid && typeof confs !== 'undefined') ? confs[fid] : null;
+		var net = (c.type == '3') ? c.v2ray_network : c.xray_network;
+		if (fc && fc.type == '8') return '⚠️ ' + lbl + '（当前主节点，前置为 Hysteria2，外层仍是 UDP）';
+		if (net == 'kcp' || net == 'quic') return '⚠️ ' + lbl + '（当前主节点，传输 ' + net + ' 仍是 UDP）';
+		return lbl + '（当前主节点）';
+	}
+	if (!split_v2_wg_via_buildable(c)) return '⚠️ ' + lbl + '（仅设为主节点时可用）';
+	return lbl;
+}
+
+// 配置里第一个 Endpoint 的端口（与后端一样先去掉行尾 # 注释）
+function split_v2_wg_conf_ep_port(conf) {
+	var m = /^\s*Endpoint\s*=\s*([^#\r\n]*)/mi.exec(conf || '');
+	var pm = /:([1-9]\d{0,4})$/.exec(m ? $.trim(m[1]) : '');
+	return pm ? pm[1] : '';
+}
+
+function split_v2_wg_via_changed() {
+	var on = !!$('#wg_dlg_via').val();
+	$('#wg_dlg_via_target_row').toggle(on);
+	var port = split_v2_wg_conf_ep_port($('#wg_dlg_conf').val()) || '<Endpoint 端口>';
+	$('#wg_dlg_via_target').attr('placeholder', '留空 = 127.0.0.1:' + port);
+}
+
+function split_v2_open_wg_dialog(id, data) {
+	_wgDlgState.id = id;
+	var title = (id == null) ? '添加 WG 线路' : ('编辑 WG 线路 #' + id);
+	var html = '<table>';
+	html += '<tr><th>名称</th><td><input type="text" id="wg_dlg_name" value="' + split_v2_html_escape(data.name) + '" maxlength="40" /></td></tr>';
+	html += '<tr><th>WireGuard 配置<br><span style="color:#888;font-size:11px;font-weight:normal;">粘贴客户端 .conf<br>全文（wg-quick 格式）</span></th>';
+	html += '<td><textarea id="wg_dlg_conf" rows="14" style="width:95%;font-family:monospace;font-size:12px;" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.0.0.2/32&#10;MTU = 1420&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = vpn.example.com:51820&#10;AllowedIPs = 0.0.0.0/0&#10;PersistentKeepalive = 25"></textarea>';
+	html += '<div style="color:#888;font-size:11px;padding-top:4px;line-height:1.6;">需 388 及以上固件（内核自带 WireGuard）。AllowedIPs 需包含要走这条线路的目标（一般填 0.0.0.0/0）；DNS / PostUp 等 wg-quick 专有项会被忽略。<br>线路故障时，走这条线路的流量会被<b>丢弃</b>，不会自动改走直连（插件重启 / 防火墙重载的那几秒与普通代理一样不在保护范围内）。</div></td></tr>';
+	html += '<tr><th>经由节点</th><td><select id="wg_dlg_via" onchange="split_v2_wg_via_changed();"></select>';
+	html += '<div style="color:#888;font-size:11px;padding-top:4px;line-height:1.6;">线路对 UDP 限速时用：WG 的包先经这个节点（TCP）送到落地，再由落地交给下面地址上的 WG 服务端。里面的 WG 仍是端到端的，tcping 照样是真实延迟；路由器多做一层加密，速度上限会低一些。<br>只列 VMess / VLESS / Trojan 节点。选当前主节点时按主节点的完整配置连接（含前置节点；前置是 Hysteria2 时外层仍是 UDP）；其它节点只支持 tcp / ws / grpc 传输、none / tls 加密（不支持 REALITY 和自定义 JSON）。开了 VLESS Vision 流控的节点不转发 UDP 443，落地 WG 端口不能是 443。</div></td></tr>';
+	html += '<tr id="wg_dlg_via_target_row"><th>落地上的 WG 地址</th><td><input type="text" id="wg_dlg_via_target" maxlength="80" style="width:60%;" value="' + split_v2_html_escape(data.via_target || '') + '" />';
+	html += '<div style="color:#888;font-size:11px;padding-top:4px;line-height:1.6;">格式 主机:端口。落地节点收到包后转发到这里；WG 服务端和节点服务端在同一台机器时用 127.0.0.1。落地的 xray 若屏蔽了发往内网 / 127.0.0.1 的流量（常见于 geoip:private 规则），需要放行这个地址。</div></td></tr>';
+	html += '</table>';
+	splitDlg.open(title, html, function() { return split_v2_save_wg_dialog(); }, {showApply: true, okText: '保存（下次重启代理生效）'});
+	$('#wg_dlg_conf').val(data.conf || '');
+	// 经由节点下拉；引用的节点已删 / 类型不再适用时插 stale 占位保留 id（CLAUDE.md 硬规则 #9）
+	var $v = $('#wg_dlg_via');
+	$v.append($('<option>', {value: '', text: '(不经由，直接连 Endpoint)'}));
+	if (typeof ss_nodes !== 'undefined') {
+		for (var i = 0; i < ss_nodes.length; i++) {
+			if (split_v2_wg_via_eligible(ss_nodes[i])) $v.append($('<option>', {value: String(ss_nodes[i]), text: split_v2_wg_via_label(ss_nodes[i])}));
+		}
+	}
+	var via = String(data.via || '');
+	if (via && $v.find('option[value="' + via + '"]').length === 0) {
+		$v.append($('<option>', {value: via, text: split_v2_wg_via_label(via), 'data-stale': '1'}));
+	}
+	$v.val(via);
+	$('#wg_dlg_conf').on('input', split_v2_wg_via_changed);
+	split_v2_wg_via_changed();
+}
+
+function split_v2_save_wg_dialog() {
+	var name = $.trim($('#wg_dlg_name').val() || '');
+	if (!name) { splitDlg.error('名称不能为空'); return true; }
+	if (split_v2_name_has_forbidden(name)) { splitDlg.error('名称不能包含 " ` $ \\ = 或换行字符'); return true; }
+	var conf = $('#wg_dlg_conf').val() || '';
+	var checks = [[/^\s*\[Interface\]/mi, '[Interface] 段'], [/^\s*PrivateKey\s*=/mi, 'PrivateKey'], [/^\s*Address\s*=/mi, 'Address'], [/^\s*\[Peer\]/mi, '[Peer] 段'], [/^\s*PublicKey\s*=/mi, 'PublicKey'], [/^\s*Endpoint\s*=/mi, 'Endpoint']];
+	for (var i = 0; i < checks.length; i++) {
+		if (!checks[i][0].test(conf)) { splitDlg.error('配置缺少 ' + checks[i][1]); return true; }
+	}
+	var via = $('#wg_dlg_via').val() || '';
+	var viaTarget = via ? $.trim($('#wg_dlg_via_target').val() || '') : '';
+	if (via) {
+		if ((conf.match(/^\s*\[Peer\]/gmi) || []).length !== 1) { splitDlg.error('选了经由节点时，配置里只能有一个 [Peer]'); return true; }
+		if (viaTarget) {
+			var vm = /^([A-Za-z0-9.-]+):([1-9]\d{0,4})$/.exec(viaTarget);
+			if (!vm || parseInt(vm[2], 10) < 1 || parseInt(vm[2], 10) > 65535) { splitDlg.error('落地上的 WG 地址格式应为 主机:端口（如 127.0.0.1:51820）'); return true; }
+		} else if (!split_v2_wg_conf_ep_port(conf)) {
+			splitDlg.error('Endpoint 里没有端口，请填写落地上的 WG 地址'); return true;
+		}
+		// VLESS Vision 流控、VMess 主节点开 Mux 时 xray 不转发 UDP 443
+		var vport = viaTarget ? viaTarget.replace(/^.*:/, '') : split_v2_wg_conf_ep_port(conf);
+		var vbad = (vport === '443') ? split_v2_wg_via_rejects_443(via) : '';
+		if (vbad) { splitDlg.error('该节点开了' + vbad + '，不转发 UDP 443 端口。请把落地 WG 端口改成 443 以外的端口，或换一个节点'); return true; }
+	}
+	var confB64 = '';
+	try { confB64 = btoa(unescape(encodeURIComponent(conf))); }
+	catch (e) { splitDlg.error('配置编码失败'); return true; }
+	var op = (_wgDlgState.id == null) ? 'create' : 'update';
+	var applyAfter = !!splitDlg.applyAfter;
+	splitDlg.error('保存中...');
+	$('#split_dlg_ok_btn').prop('disabled', true);
+	$('#split_dlg_ok_apply_btn').prop('disabled', true);
+	split_v2_wg_persist(op, _wgDlgState.id, name, confB64, via, viaTarget, function(ok, errmsg) {
+		$('#split_dlg_ok_btn').prop('disabled', false);
+		$('#split_dlg_ok_apply_btn').prop('disabled', false);
+		if (!ok) { splitDlg.error('保存失败：' + (errmsg || '未知错误')); return; }
+		splitDlg.close();
+		if (applyAfter) {
+			// WG 接口只在代理启动时建立，改了线路要重启代理才生效（同 Mode 弹窗「保存并立即生效」）
+			var arg = (String(db_ss['ss_basic_enable'] || '0') === '1') ? 'start' : 'stop';
+			if (typeof is_ws_available === 'function' && is_ws_available()) push_data_ws('ss_config.sh', arg, {});
+			else push_data('ss_config.sh', arg, {});
+		}
+	});
+	return true; // 异步
+}
+
+function split_v2_delete_wg_line(id) {
+	var name = db_ss['ss_wg_line_' + id + '_name'] || '(unnamed)';
+	var users = split_v2_wg_line_usedby(id);
+	if (users.length) {
+		alert('WG 线路 #' + id + ' (' + name + ') 正被以下 Mode 使用，请先在 Mode 里改掉对应动作再删除：\n\n  - ' + users.join('\n  - '));
+		return;
+	}
+	if (!confirm('删除 WG 线路 #' + id + ' (' + name + ') ?')) return;
+	split_v2_wg_persist('delete', id, '', '', '', '', function(ok, errmsg) {
+		if (ok) return;
+		if (String(errmsg || '').indexOf('in_use:') === 0) {
+			alert('WG 线路 #' + id + ' (' + name + ') 正被以下 Mode 使用，请先在 Mode 里改掉对应动作再删除：\n\n  - ' + String(errmsg).substring(7).split(',').join('\n  - '));
+		} else {
+			alert('删除失败：' + (errmsg || '请稍后重试。'));
+		}
+	});
+}
+
+// FORK doge.14.x: 下载规则内容（rule_<id>.txt）——ss_conf.sh rule_export 拷到 /tmp/files 后由浏览器下载
+function split_v2_download_rule(r) {
+	var id = db_ss['ss_split_rule_' + r + '_id'];
+	if (!id) return;
+	var name = db_ss['ss_split_rule_' + r + '_name'] || ('rule_' + id);
+	var reqId = parseInt(Math.random() * 1e8);
+	$.ajax({
+		type: 'POST', cache: false, url: '/_api/',
+		data: JSON.stringify({"id": reqId, "method": "ss_conf.sh", "params": ["rule_export"], "fields": {"ss_split_rule_export_id": String(id)}}),
+		dataType: 'json',
+		success: function(resp) {
+			if (!resp || resp.result != reqId) { alert('下载失败，请稍后重试。'); return; }
+			download_blob_file('_root/files/fss_rule_' + id + '.txt', String(name).replace(/[\\\/:*?"<>|]/g, '_') + '.txt');
+		},
+		error: function() { alert('下载失败，请稍后重试。'); }
+	});
+}
+
 // ============ 引用检查 + ID 分配 helpers ============
 function split_v2_mode_users(modeId) {
 	var users = [];
@@ -7036,9 +7373,11 @@ function split_v2_build_action_html(idPrefix, value, includeReject) {
 	html += '<option value="proxy_main">跟随主节点</option>';
 	html += '<option value="proxy_node">代理(节点)</option>';
 	html += '<option value="proxy_chain">代理(链式)</option>';
+	html += '<option value="wg">WG 线路</option>'; // FORK doge.14.x
 	html += '</select>';
 	html += '<span id="' + idPrefix + '_front_wrap" class="act-pick act-hidden"><span class="act-pick-lbl">【前置节点】</span><select id="' + idPrefix + '_front"></select></span>';
 	html += '<span id="' + idPrefix + '_node_wrap" class="act-pick act-hidden"><span class="act-pick-lbl" id="' + idPrefix + '_node_lbl">【代理节点】</span><select id="' + idPrefix + '_node"></select></span>';
+	html += '<span id="' + idPrefix + '_wg_wrap" class="act-pick act-hidden"><span class="act-pick-lbl">【WG 线路】</span><select id="' + idPrefix + '_wg"></select></span>';
 	return html;
 }
 
@@ -7050,11 +7389,12 @@ function split_v2_action_type_changed(idPrefix) {
 	$('#' + idPrefix + '_front_wrap').toggleClass('act-hidden', !isChain);
 	$('#' + idPrefix + '_node_wrap').toggleClass('act-hidden', !(isNode || isChain));
 	$('#' + idPrefix + '_node_lbl').text(isChain ? '【落地节点】' : '【代理节点】');
+	$('#' + idPrefix + '_wg_wrap').toggleClass('act-hidden', t !== 'wg');
 }
 
 function split_v2_populate_action_selects(idPrefix, value) {
 	var v = value || 'direct';
-	var type = 'direct', nodeId = '', frontId = '';
+	var type = 'direct', nodeId = '', frontId = '', wgId = '';
 	if (v === 'reject') type = 'reject';
 	else if (v === 'proxy_main') type = 'proxy_main'; // FORK doge.13
 	else if (v.indexOf('proxy_chain:') === 0) {
@@ -7065,6 +7405,9 @@ function split_v2_populate_action_selects(idPrefix, value) {
 	} else if (v.indexOf('proxy_node:') === 0) {
 		type = 'proxy_node';
 		nodeId = v.substring(11);
+	} else if (v.indexOf('wg:') === 0) {
+		type = 'wg'; // FORK doge.14.x
+		wgId = v.substring(3);
 	}
 	var $t = $('#' + idPrefix + '_type');
 	var $n = $('#' + idPrefix + '_node');
@@ -7103,9 +7446,20 @@ function split_v2_populate_action_selects(idPrefix, value) {
 	if (frontId && $f.find('option[value="' + frontId + '"]').length === 0) {
 		$f.append($('<option>', {value: frontId, text: '⚠️ 前置缺失 #' + frontId, 'data-stale': '1'}));
 	}
+	// FORK doge.14.x: WG 线路下拉；引用的线路已删时插 stale 占位保留 id（CLAUDE.md 硬规则 #9）
+	var $w = $('#' + idPrefix + '_wg');
+	$w.empty();
+	var _wids = split_v2_wg_line_ids();
+	for (var wi = 0; wi < _wids.length; wi++) {
+		$w.append($('<option>', {value: String(_wids[wi]), text: split_v2_wg_line_label(_wids[wi])}));
+	}
+	if (wgId && $w.find('option[value="' + wgId + '"]').length === 0) {
+		$w.append($('<option>', {value: wgId, text: '⚠️ WG 线路缺失 #' + wgId, 'data-stale': '1'}));
+	}
 	$t.val(type);
 	if (nodeId) $n.val(nodeId);
 	if (frontId) $f.val(frontId);
+	if (wgId) $w.val(wgId);
 	split_v2_action_type_changed(idPrefix);
 }
 
@@ -7114,6 +7468,7 @@ function split_v2_collect_action(idPrefix) {
 	// FORK doge.13: proxy_main 与 direct/reject 同属字面量字符串，无附加参数
 	if (t === 'direct' || t === 'reject' || t === 'proxy_main') return t;
 	if (t === 'proxy_node') return 'proxy_node:' + ($('#' + idPrefix + '_node').val() || '');
+	if (t === 'wg') return 'wg:' + ($('#' + idPrefix + '_wg').val() || '');
 	if (t === 'proxy_chain') {
 		var f = $('#' + idPrefix + '_front').val() || '';
 		var n = $('#' + idPrefix + '_node').val() || '';
@@ -7130,7 +7485,7 @@ function split_v2_new_mode() {
 	split_v2_open_mode_dialog(null, {
 		id: modeId, name: '新 Mode ' + modeId, builtin: '0',
 		udp_proxy: '1', block_quic: '0', apply_blackwhite: '1',
-		dns_mode: 'split', default_action: 'direct', rules: []
+		dns_mode: 'split', ip_layer: '0', default_action: 'direct', rules: []
 	});
 }
 
@@ -7153,6 +7508,7 @@ function split_v2_edit_mode(m) {
 		block_quic: db_ss['ss_split_mode_' + m + '_block_quic'] || '0',
 		apply_blackwhite: db_ss['ss_split_mode_' + m + '_apply_blackwhite'] || '1',
 		dns_mode: db_ss['ss_split_mode_' + m + '_dns_mode'] || 'split',
+		ip_layer: db_ss['ss_split_mode_' + m + '_ip_layer'] || '0',
 		default_action: db_ss['ss_split_mode_' + m + '_default_action'] || 'direct',
 		rules: rules
 	});
@@ -7175,6 +7531,8 @@ function split_v2_open_mode_dialog(slot, data) {
 	html += '<tr><th>屏蔽 QUIC</th><td><label><input type="checkbox" id="mode_dlg_block_quic"' + (data.block_quic == '1' ? ' checked' : '') + disRun + '/> 屏蔽 UDP/443，HTTP/3 回退 TCP</label></td></tr>';
 	html += '<tr><th>受全局黑白名单影响</th><td><label><input type="checkbox" id="mode_dlg_apply_blackwhite"' + (data.apply_blackwhite == '1' ? ' checked' : '') + disRun + '/> 应用 ss_wan_white_domain / ss_wan_black_domain</label></td></tr>';
 	html += '<tr><th>DNS 模式</th><td><select id="mode_dlg_dns_mode"' + disRun + '><option value="split"' + (data.dns_mode === 'split' ? ' selected' : '') + '>split (智能分流, chinadns-ng)</option><option value="global"' + (data.dns_mode === 'global' ? ' selected' : '') + '>global (海外 upstream，所有域名经代理)</option><option value="remote"' + (data.dns_mode === 'remote' ? ' selected' : '') + '>remote (远程DNS, 在落地节点解析)</option></select></td></tr>';
+	// FORK doge.14.x: IP 层分流（真实 Tcping）
+	html += '<tr><th>IP 层分流</th><td><label><input type="checkbox" id="mode_dlg_ip_layer"' + (data.ip_layer == '1' ? ' checked' : '') + disRun + '/> 规则在 iptables 层判定（真实 Tcping）</label><div style="color:#888;font-size:11px;padding-top:2px;line-height:1.6;">开启后：直连和 WG 线路不经代理程序，tcping 显示真实延迟；代理节点照旧（tcping 仍只量到路由器）。<br>域名规则按 DNS 解析结果匹配，只对 DNS 经过路由器的设备有效；域名超过 3 万条的规则（如内置大陆白名单）只按其中的 IP 段匹配。</div></td></tr>';
 	html += '<tr><th>兜底动作 default_action</th><td>' + split_v2_build_action_html('mode_dlg_default_action', data.default_action, false) + '<div style="color:#888;font-size:11px;padding-top:2px;">不能是「屏蔽」(避免所有流量被屏蔽的死锁)</div></td></tr>';
 	html += '<tr><th>规则列表<br><span style="color:#888;font-size:11px;font-weight:normal;">按顺序逐条匹配<br>首条命中决定动作</span></th><td><div id="mode_dlg_rules_list"></div>' + (_modeDlgState.builtin ? '' : '<input type="button" class="ss_btn" style="margin-top:6px;cursor:pointer;" onclick="split_v2_mode_dlg_rule_add();" value="+ 添加规则" />') + '</td></tr>';
 	html += '</table>';
@@ -7323,6 +7681,7 @@ function split_v2_save_mode_dialog() {
 	var quic = $('#mode_dlg_block_quic').is(':checked') ? '1' : '0';
 	var bw = $('#mode_dlg_apply_blackwhite').is(':checked') ? '1' : '0';
 	var dnsMode = $('#mode_dlg_dns_mode').val() || 'split';
+	var ipLayer = $('#mode_dlg_ip_layer').is(':checked') ? '1' : '0';
 	var defAction = split_v2_collect_action('mode_dlg_default_action');
 	if (defAction === 'reject') {
 		splitDlg.error('兜底动作不能是「屏蔽」');
@@ -7330,6 +7689,12 @@ function split_v2_save_mode_dialog() {
 	}
 	split_v2_collect_mode_dlg_rules();
 	var rules = _modeDlgState.rules;
+	// FORK doge.14.x: 选了「WG 线路」却一条线路都没有时，collect 出来是 "wg:"，提前拦下
+	var _acts = [defAction];
+	for (var ai = 0; ai < rules.length; ai++) _acts.push(rules[ai].action);
+	for (var aj = 0; aj < _acts.length; aj++) {
+		if (_acts[aj] === 'wg:') { splitDlg.error('选了「WG 线路」但还没有任何 WG 线路，请先在下方「WG 线路」里添加'); return true; }
+	}
 	var slot = _modeDlgState.editSlot;
 	// FORK doge.13: Mode CRUD 改走 ss_split_mode_save.sh helper（合同 §6 D11）
 	// 后端接管 slot 计算 / builtin 字段保护 / acl & default_mode_id fallback / slot shift。
@@ -7341,6 +7706,7 @@ function split_v2_save_mode_dialog() {
 		block_quic: quic,
 		apply_blackwhite: bw,
 		dns_mode: dnsMode,
+		ip_layer: ipLayer,
 		default_action: defAction,
 		rules: rules // [{rid, action}]，helper 内部 base64
 	};
@@ -7456,7 +7822,7 @@ function split_v2_open_rule_dialog(slot, data) {
 	html += '<tr><th id="rule_dlg_payload_th">规则内容<br><span style="color:#888;font-size:11px;font-weight:normal;">一行一条<br>域名/IP/CIDR 混排<br># 起头为注释</span></th>';
 	html += '<td><textarea id="rule_dlg_payload" rows="10" style="width:95%;font-family:monospace;font-size:12px;" placeholder="example.com&#13;&#10;# 注释&#13;&#10;1.2.3.0/24&#13;&#10;1.2.3.4"></textarea>';
 	if (slot != null) {
-		html += '<div style="color:#888;font-size:11px;padding-top:4px;">留空提交 = <b>不覆盖</b>现有文件（仅更新名称/URL/小时数）；如要清空规则文件请输入单个 "#" 字符。</div>';
+		html += '<div style="color:#888;font-size:11px;padding-top:4px;">留空提交 = <b>不覆盖</b>现有文件（仅更新名称/URL/小时数）；如要清空规则文件请输入单个 "#" 字符。<a href="javascript:void(0);" style="color:#6ea8fe;" onclick="split_v2_download_rule(' + slot + ');">⇩ 下载现有内容</a>（改完整份粘贴回来提交即可）</div>';
 	}
 	html += '</td></tr>';
 	html += '</table>';
@@ -14300,6 +14666,7 @@ var tab_actions = {
 		$('#apply_button').show();
 		if (typeof render_split_mode_list === 'function') { render_split_mode_list(); }
 		if (typeof render_split_rule_list === 'function') { render_split_rule_list(); }
+		if (typeof render_split_wg_list === 'function') { render_split_wg_list(); }
 	}
 };
 
@@ -17352,6 +17719,13 @@ function render_dns_upstream_rows() {
 													<tbody>
 														<tr><td colspan="2" style="padding:0;"><div id="split_rule_list_wrap" style="min-height:60px;max-height:440px;overflow-y:auto;padding:8px;"><span style="color:#888;">(等到主代理重启代理后此处会有数据)</span></div></td></tr>
 														<tr><td colspan="2" style="padding:6px;"><div id="split_rule_addslot" class="split-add-slot"></div></td></tr>
+													</tbody>
+												</table>
+												<table id="table_split_wg" width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable" style="margin-top:8px;">
+													<thead><tr><td class="IPQOSTitle split-sec-head" colspan="2" align="left">WG 线路 <a class="hintstyle" style="color:#03a9f4;font-weight:normal;" href="javascript:void(0);" onclick="openssHint(223);"><u>说明</u></a></td></tr></thead>
+													<tbody>
+														<tr><td colspan="2" style="padding:0;"><div id="split_wg_list_wrap" style="min-height:60px;max-height:440px;overflow-y:auto;padding:8px;"><span style="color:#888;">(暂无数据)</span></div></td></tr>
+														<tr><td colspan="2" style="padding:6px;"><div id="split_wg_addslot" class="split-add-slot"></div></td></tr>
 													</tbody>
 												</table>
 											</div>

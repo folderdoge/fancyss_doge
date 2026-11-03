@@ -93,7 +93,8 @@ doge.12 是 1-2 周量级的架构跃迁，单次 release 全切风险极大。�
 | `ss_split_mode_<m>_udp_proxy` | "0"/"1" | 启用 UDP 代理 |
 | `ss_split_mode_<m>_block_quic` | "0"/"1" | 屏蔽 QUIC |
 | `ss_split_mode_<m>_apply_blackwhite` | "0"/"1" | 受全局黑白名单影响 |
-| `ss_split_mode_<m>_dns_mode` | "split"/"global" | DNS 模式 |
+| `ss_split_mode_<m>_dns_mode` | "split"/"global"/"remote" | DNS 模式 |
+| `ss_split_mode_<m>_ip_layer` | "0"/"1" | **FORK doge.14-beta.25 新增**：IP 层分流（真实 Tcping）。空/缺省 = 0（存量 Mode 无需迁移）。详见 §6.3 D45 |
 | `ss_split_mode_<m>_default_action` | string | 兜底动作（编码见 §1.5；**不可为 reject**） |
 | `ss_split_mode_<m>_rule_count` | int | rules[] 长度 |
 | `ss_split_mode_<m>_rule_<r>_rid` | int | 引用的 Rule.id |
@@ -134,6 +135,7 @@ dbus key 中的 `<m>` (Mode 索引) / `<r>` (rule 序号) / `<i>` (Rule 索引) 
 | 代理（跟随主节点） | `proxy_main`（**doge.13 beta 新增 sentinel**，xray 生成器实时查 `ssconf_basic_node` / `ssconf_basic_node_front` 转译） |
 | 代理（节点 X） | `proxy_node:<node_id>` |
 | 代理（链式 Y→Z） | `proxy_chain:<front_id>:<landing_id>` |
+| WG 线路 W | `wg:<wg_id>`（**FORK doge.14-beta.25 新增**，wg_id 1~255；线路已删 → 运行时 fail-closed 丢弃，详见 §6.3 D45） |
 
 > **`proxy_main` sentinel（doge.13 beta 落地，详见 §6.2 D12 兑现段）**：解决 stale 节点 ID 问题。alpha 阶段 install.sh::migrate_split_routing_v1 把当前 `ssconf_basic_node` 烘焙成具体 ID 写入 Mode 2 rule_5/rule_6 action，主节点变更后 dbus 残留 stale。doge.13 改写为字面量 `proxy_main`，由 [ssconfig.sh::ss_split_action_to_tag](../../fancyss/ss/ssconfig.sh) 解析、xray 生成器查实时主节点构建 outbound。ASP action select 加 `proxy_main` option（默认值）。Mode helper (`ss_split_mode_save.sh`) 接受该字面量。**新代码写 action 字符串时优先用 `proxy_main`**，仅在用户显式指定异于主节点的代理时才写 `proxy_node:<id>`。
 
@@ -180,7 +182,8 @@ DNS tab 的「国内 / 国外（可增删行）」+「全局（单行）」三�
 | `ss_split_mode_save_udp_proxy` | "0"/"1" | 同 §1.3 |
 | `ss_split_mode_save_block_quic` | "0"/"1" | 同 §1.3 |
 | `ss_split_mode_save_apply_blackwhite` | "0"/"1" | 同 §1.3 |
-| `ss_split_mode_save_dns_mode` | "split"/"global" | 同 §1.3 |
+| `ss_split_mode_save_dns_mode` | "split"/"global"/"remote" | 同 §1.3 |
+| `ss_split_mode_save_ip_layer` | "0"/"1" | 同 §1.3（空 = 0，兼容旧前端） |
 | `ss_split_mode_save_default_action` | string | 同 §1.3 action 编码（§1.5） |
 | `ss_split_mode_save_rule_count` | int | rules[] 长度 |
 | `ss_split_mode_save_rule_<r>_rid` | int | 引用的 Rule.id |
@@ -907,6 +910,67 @@ migrate_split_routing_v3() {
 - 前端：下拉框 `[split,global,remote]`、"测试"选中 remote、三卡片 chip「DNS 全局/分流/远程」、保存经 save.sh 校验持久化 `remote`、无 console 错。
 
 **状态**：✅ 随 doge.14-beta.24 发版。CLAUDE.md #38。
+
+#### D45: WG 线路（内核 WireGuard）+ Mode 级「IP 层分流」——让 tcping 显示真实延迟（doge.14-beta.25）
+
+**背景**：用户（付费定制）要求「走某 Mode 的设备 tcping 显示对应线路的真实延迟」：直连显示「用户→目标」，走线路显示「用户→线路→目标」。分流路径下 LAN 的 TCP 全部先经 TPROXY 进 xray，握手由 xray 在本机代答（xray 要等首包里的 SNI/Host 才能按域名分流，握手只能先接下）→ tcping 永远只量到路由器。vless/vmess/trojan/ss 等中转型协议原理上做不到「用户→代理→目标」（握手必须本地终结，且协议不回报「已连上目标」）；**只有三层隧道（WireGuard）能端到端透传握手**。
+
+**数据**：
+- WG 线路：`ss_wg_line_<id>_name` / `ss_wg_line_<id>_conf`（base64 的 wg-quick 配置全文；含 `=` 的 key 不能裸存 dbus），id 1~255（slot == id，删除留空位、新建取最小空闲）。CRUD 走新 helper [ss_wg_line_save.sh](../../fancyss/scripts/ss_wg_line_save.sh)（临时 key `ss_wg_line_save_{op,id,name,conf_b64}` → `_result`/`_error`；删除时被 Mode 引用则拒绝 `in_use:<Mode 名>`）。
+- Mode：`ss_split_mode_<m>_ip_layer`（§1.3）；动作编码 `wg:<id>`（§1.5），规则动作与兜底动作都可用。
+
+**运行时（[ss_wg_line.sh](../../fancyss/scripts/ss_wg_line.sh)，ssconfig.sh 顶部 source，所有调用点 `type fn && fn` 守卫）**：
+- **WG 线路**（`fss_wg_start_all`，apply_ss 中 `load_iptables` 之前）：每条线路 `fsswg<id>` 内核接口（`modprobe wireguard` → `ip link add type wireguard` → `wg setconf`，wg-quick 专有键 Address/DNS/MTU/Table/Pre·PostUp/Down/SaveConfig/FwMark 剥掉，Endpoint 主机名先直连 223.5.5.5/119.29.29.29 解析成 IPv4 回填）；策略路由 `ip rule fwmark (id<<22)/0x3fc00000 table 320+id pref 8100+id`（第 22~29 位：避开 TPROXY/固件 QoS 的 `0x07` 与自适应 QoS 的 `0xc03fffff`）。**fail-closed**（`__fss_wg_ensure_failclosed`，幂等）：ip rule + 表内 `blackhole default metric 4096` 在接口创建**之前**就装好；IP 层建 `FSS_WGM_<id>` 时、xray 生成 `out_wg_<id>` 时也各装一次——线路刚配好还没重启插件、防火墙重载先跑到时，打了标记的包也只会被丢弃，不会按主表漏到宽带直连。`fss_wg_stop_all` 只删「pref 区间 + 本插件掩码」的规则，不误伤自动落位的 TPROXY 规则。防火墙（`fss_wg_load_iptables`，`load_iptables_split` 末尾，随防火墙重载重建）：nat `FSS_WG_NAT` MASQUERADE `-o fsswg+`、mangle `FSS_WG_MSS`（**① `-o/-i fsswg+ -j MARK --set-xmark 0x01/0x7` 让博通 flow cache 不加速 WG 流量**——固件自家 VPN 同款做法；② SYN 按隧道 MTU 钳制 + 从 WG 进来的 SYN-ACK 按线路 MTU `--set-mss <mtu-40>`，上传方向不依赖 PMTU 探测）、filter `FSS_WG_FWD`/`FSS_WG_IN` 放行转发与回程；接口 `rp_filter=0`（回程源地址是公网目标，按主表反查不走 WG 会被严格反向路径过滤丢掉）。
+- **xray 侧**：`ss_split_action_to_tag` 新增 `wg:<id>` → `out_wg_<id>`（线路不存在 → `out_reject`）；outbound = `freedom`（`domainStrategy: UseIPv4`——只有 IPv4 策略路由，远程 DNS Mode 下目标是域名时不能解析出 AAAA 走 IPv6 主表）+ `streamSettings.sockopt.mark=<id>*4194304`，内核按 mark 走同一套策略路由。用于未开 IP 层分流的 Mode 里的 WG 动作（tcping 不真实，但路由正确），以及 IP 层 Mode 交给 xray 后按嗅探域名命中 WG 规则的流量。
+- **IP 层分流**（`fss_iplayer_*`）：开了 `ip_layer` 的 Mode，`load_iptables_split` 里该 Mode 的设备不再下 `-p tcp/udp -j TPROXY`，改为 `<src> -j FSS_ML_<mid>` + `<src> -j RETURN`（默认设备：链尾 `-j FSS_ML_<default>`）。`FSS_ML_<mid>` 按与 `generate_xray_json_split` **相同顺序**判定：白名单 IP/域名 → 黑名单 IP/域名（兜底=直连时跳过，同 xray）→ Mode 规则逐条 → 兜底。目标映射：直连 `-j RETURN`；WG `-g FSS_WGM_<id>`（MARK 后 RETURN）；线路不存在 `-j DROP`；代理/屏蔽/未设置 `-g FSS_MLX_<mid>`（TCP TPROXY、UDP 仅 udp_proxy=1 时 TPROXY 否则直连，同非 IP 层口径）。用 `-g` 而非 `-j`：被跳链 RETURN 时直接回到 SHADOWSOCKS（由紧跟的设备 RETURN 收尾）。规则匹配：host 规则的 IPv4/CIDR 行进静态集合 `fss_rip_<rid>`；域名行生成 dnsmasq `ipset=/域名/fss_rdm_<rid>`（解析时写入，`+`/`domain:`/`full:` 前缀按后缀匹配处理；label > 63 / 名字 > 253 的丢弃，否则主 dnsmasq 读配置报错起不来）。**dnsmasq 一个查询只取最长匹配的那条 `ipset=`**，故 `__fss_ipl_build_dnsmasq_conf` 把同一域名在各规则/黑白名单里的集合合并成一行，并给子域名那行并上所有父域名的集合；端口规则 `-p tcp/udp --dport`。**单条规则域名 > 30000（如内置大陆白名单 chnlist）不交 dnsmasq，只按其中 IP 段匹配**（记入 `/tmp/fss_iplayer_incomplete.txt`）；内置 GFW 规则（数千条）照常交 dnsmasq。**安全阀**：若某条「非直连」规则因超限没能完整下沉、而 Mode 兜底是直连，则兜底改交 xray 补判——否则这些域名会被 IP 层直接放成直连（如 GFW 站点直连打不开，审查实证的 MAJOR）。
+- **集合与 dnsmasq 配置生命周期**：`fss_iplayer_prepare` 在 apply_ss 的 `create_dnsmasq_conf` 之后、任何 `restart_dnsmasq` 之前建集合并写 `/tmp/fss_iplayer_dnsmasq.conf`（主 dnsmasq 经 `/jffs/configs/dnsmasq.d/fss_iplayer.conf` 软链读；DNS 重定向的重试前端 65356/65357 以它代替 `--conf-file=/dev/null`，前端在此先 `stop_dns_redirect_fronts`，后面带新配置重起）。**防火墙重载（start_nat）不 flush 集合**（只 `-! -N` 兜底建空集合），保留 dnsmasq 已写入的 IP；集合 `maxelem 1048576`（规则文件上限 100 万行，默认 65536 会静默丢条目）。**prepare 落 `/tmp/fss_iplayer_prepared.txt`（mode/rule 清单）**：Mode 开关或规则改了没重启、防火墙重载先跑到时，`fss_iplayer_ensure_mode` 发现不在清单里就返回 1 → 该 Mode 暂按普通 TPROXY 交 xray（否则新规则在 IP 层永远不命中、落直连兜底）；规则文件在 prepare 时缺失记为 incomplete；完整重启/停止时 `flush_ipset_split` → `fss_iplayer_destroy_ipsets` 删集合与配置，`flush_iptables` 末尾删 FSS_* 链与 WG 防火墙规则，`disable_ss` 末尾 `fss_wg_stop_all` 删接口/规则/表。
+
+**边界（已写进 Mode 弹窗说明 + 帮助 223）**：
+- 只有直连与 WG 线路能显示真实延迟；代理节点照旧（原理限制）。
+- 域名规则在 IP 层靠「路由器看到 DNS 解析」：DNS 重定向开或设备 DNS=路由器才生效；设备用 DoH/私人 DNS 时域名规则不命中，落到后续规则/兜底（兜底=WG 时即走 WG，不断网）。
+- 多个网站共用同一 CDN IP 时会一起命中（DNS→ipset 方案的固有代价）。
+- 一条连接中途其目标 IP 才被写进某集合时，后续包会换路由（极少见；不做 CONNMARK 定格以保持实现简单）。
+- 只覆盖 IPv4。内网（10/172.16/192.168）仍在 SHADOWSOCKS 链头被 `ignlist_minimal` 放行给系统路由，IP 层 Mode 里的「内网走 WG」规则不会生效。
+
+**beta.26 真机修复（用户报「WG 上传只有 30M、开头 1~2 秒冲高后掉下来；超过 MTU 的 ping 直接超时不回『需要分片』」）**：测试环境（51.2 用 netns+macvlan 造 WG 服务端 192.168.51.4，iperf3 压测）复现为**上传直接卡死**。服务端抓包：客户端→服务端方向前几个包正常（已伪装成 WG 地址），之后服务端 wg0 `rx_errors` 持续上涨（收到**未伪装**的局域网源地址，不在 AllowedIPs → 丢），服务端回包反复重传。**根因 = 博通 flow cache**：一条连接的前几个包走 Linux 慢速通道（NAT、MTU 检查都正常），flow cache 学到后把后续包挪到快速通道，跳过 MASQUERADE 和「超 MTU 回 ICMP」。`fc disable` 后上传立刻恢复（266 Mbps，32 位测试机的加密上限）。`SKIPLOG` 目标本机内核不支持；固件 rc 里给 VPN 接口用的是 `mangle FORWARD ... -j MARK --set-mark 0x01/0x7`，照做后**加速保持开启**：WG 上传 218 / 下载 322 Mbps、直连基准仍 939 Mbps、超 MTU ping 正常回「需要分片」。症状对照：测速软件多连接，每条新连接头 1~2 秒走慢速通道 = 「冲高」，被加速接手后坏掉 = 「掉下来」。**今后任何新加的「转发进某个虚拟接口」的路径（隧道、策略路由到非物理口）都要考虑 flow cache，先 `fc disable` 对比一次。**
+
+**连带修复**：
+- [ss_split_rule_save.sh](../../fancyss/scripts/ss_split_rule_save.sh)：编辑规则时内容框留空会把 `rule_<id>.txt` **清空**（前端提示却写「留空 = 不覆盖」）→ 只改名字/更新间隔也会抹掉规则内容。改为 update + 文件已存在时保留原文件；清空仍按约定输入单个 `#`。
+- 规则卡片与编辑弹窗新增「下载」：[ss_conf.sh](../../fancyss/scripts/ss_conf.sh) 新 action `rule_export`（读 dbus `ss_split_rule_export_id`，拷 `rule_<id>.txt` 到 `/tmp/files/fss_rule_<id>.txt`，浏览器取 `_root/files/...`）。
+
+**验证**：静态检查（`sh -n` 全部脚本、asp 内联 JS 逐块 `node --check`）+ 子代理代码审查；测试机 51.1 确认内核 WireGuard / TCPMSS / MARK xmark / iptables `-g` / `ip rule fwmark/mask pref` / blackhole 路由 / dnsmasq ipset 编译选项均可用。**端到端真机（WG 服务端）待用户环境验收**。
+
+**状态**：⏳ doge.14-beta.25 构建交付用户实测 → 用户反馈 WG 上传慢 → beta.26 修 flow cache（测试环境 iperf3 实测见上）。
+
+#### D46: WG 线路「经由节点」——WG 包进 VMess/VLESS/Trojan 节点的 TCP 连接，绕开线路对 UDP 的限速（doge.14-beta.27）
+
+**背景**：用户（付费定制）装 beta.26 后 WG 上传仍「冲高后掉下来」。用户在自己那边换官方客户端测，结论是不管怎样上传都只有 30 Mbps，下载测速结束后上传要等几分钟才恢复，确认是线路对 UDP 的 QoS。同一条线路走 vless（TCP）正常，落地是用户自有设备，可以配合改。方案：外层改走节点的 TCP 连接，内层仍是端到端的 WG，tcping 照样是真实「用户→WG→目标」延迟。
+
+**数据**：`ss_wg_line_<id>_via`（经由节点 id，空表示不经由）、`ss_wg_line_<id>_via_target`（经由时落地 xray 要连的 WG 服务端「主机:端口」，只接受 IPv4 / 主机名；空表示 `127.0.0.1:<原 Endpoint 端口>`，原 Endpoint 往往是中转地址，包进节点后应由落地直接交给本机 WG 服务端）。[ss_wg_line_save.sh](../../fancyss/scripts/ss_wg_line_save.sh) 新增临时 key `ss_wg_line_save_via` / `_via_target`：create/update 都会写，经由为空时连同 target 一起删；delete 时一并清理。
+
+**数据路径**：路由器 `fsswg<id>` 先发 UDP 到 `127.0.0.1:(14000+id)`，进本机 xray 的 dokodemo-door 入站 `wgvia_<id>`（`network: udp`，固定转发到 via_target，不嗅探）。路由规则 `inboundTag wgvia_<id>` 指向节点出站，经节点（TCP）到落地 xray，落地 xray 再以 UDP 发到 via_target 上的 WG 服务端。
+- [ss_wg_line.sh](../../fancyss/scripts/ss_wg_line.sh) `__fss_wg_start_line`：经由时只允许一个带 Endpoint 的 [Peer]。Endpoint 换成 `127.0.0.1:(14000+id)`，不再解析原地址。没配 `PersistentKeepalive` 就补 25：xray 的 UDP 转发空闲后会被回收，回收后对端的包送不回来。启动后用 `netstat -lnu` 确认本机 xray 确实在听这个端口，没在听就打 ❌，说明分流配置没生成或已回退。
+- `generate_xray_json_split` 第 2b 段生成 `wgvia_list`，3a 段追加入站，路由规则排在各 Mode 规则之前，jq 合并时同样清掉旧的 `wgvia_*` 入站。
+  - **出站选择**：经由节点就是当前主节点时用 `out_main`，即主节点的完整配置（REALITY / 自定义 JSON / 前置节点都支持）；其它节点按 `out_node_<X>` 构建，只支持 tcp/ws/grpc 传输、none/tls 加密。
+  - **fail-closed**：节点不存在、类型不是 3/4/5（SS / Hysteria2 的 UDP 仍以 UDP 发出，绕不开限速），或出站构建失败时，规则一律改为 `out_reject`。4d 的 fallback 对 `wgvia_*` 入站例外，不改走 `out_main`，否则会连到别的落地。
+  - **UDP 443**：落地端口是 443 时，若节点开了 VLESS Vision 流控（`xtls-rprx-vision-udp443` 除外），或经由的是开了 Mux 的 VMess 主节点，xray 会拒转 UDP 443（`XTLS rejected UDP/443`），直接 ❌ + `out_reject`。主节点的 flow 按 `creat_vless_json` 的口径计算实际运行值：无加密，且「非 vless 或 encryption=none」时清空 flow，所以存了 vision 也不误报。端口不接受前导 0，否则「0443」会绕过按字符串比较的 443 检查。页面卡片按线路实际的落地端口做同样的判断。
+  - **外层仍是 UDP 的情况**：经由主节点而主节点前置是 Hysteria2，或主节点传输是 kcp/quic 时，外层仍是 UDP，只打 ⚠️ 提醒。
+- [ss_node_subscribe.sh](../../fancyss/scripts/ss_node_subscribe.sh) `remove_all_node`：删光节点后 `fss_node_next_id` 会从 1 重新分配，所以把所有 `ss_wg_line_<id>_via` 写成 0（不存在的节点）。这样线路会断开并在日志、页面上提示，既不会悄悄改回 UDP 直连，也不会让新导入的同 id 节点被误当成经由节点。
+- 页面：WG 弹窗新增「经由节点」下拉（只列 VMess/VLESS/Trojan；引用的节点已删时插 stale 占位，保留 id，见硬规则 #9）和「落地上的 WG 地址」输入框。「当前主节点」按 `get_saved_current_node_id()` 判断（schema 2 下 `db_ss.ssconf_basic_node` 不会随切换更新）。非主节点无法构建出站、或主节点外层仍是 UDP 时，标签以 ⚠️ 开头，卡片 chip 标灰。删节点时，引用提醒会列出经由该节点的 WG 线路。Endpoint 端口识别与后端一样先去掉行尾 `#` 注释。
+
+**已知限制**：
+- **主节点类型为 Trojan(5) / Hysteria2(8) / AnyTLS(9) 时 `generate_xray_json_split` 不运行**（`start_trojan`/`start_hy2`/`start_anytls` 不调用它；这是 doge.14 起就存在的问题，影响整套分流，不只经由），此时经由线路不可用，启动日志会报 ❌。单独立项修复。
+- 速度上限受路由器 xray 转发 UDP 的速度限制：单线程逐包转发。32 位测试机 TUF-AX3000 V2 上经由隧道的原始 UDP 承载约 85 Mbps，超出部分在 127.0.0.1:(14000+id) 的接收队列溢出丢弃（`RcvbufErrors` 上涨）；内层 TCP 上传约 50~60 Mbps、下载约 54 Mbps。同一 vless 节点直接代理 TCP 约 870 Mbps，可见瓶颈不在节点。调大 policy `bufferSize`（userLevel 单独一档）无效；全局 `rmem_default` 提到 4 MB 只多出约 10%，不值得改系统参数，两者均未采用。
+- TCP 套 TCP：线路丢包多时内层吞吐下降得比直连 WG 更明显。
+
+**验证（测试环境）**：51.2 用 netns `wgsrv` + macvlan 192.168.51.4 做落地，跑 WG 服务端 + xray 1.8.16 vless（tcp/none）服务端；路由器 51.1 热替换新代码，建测试节点 #560 指向落地。
+- 握手经 xray→vless→落地→WG 服务端成功。
+- 落地出口加 20ms 延迟后，经由隧道 tcping 为 22~26 ms，即真实延迟（路由器本地代答只会是 1 ms 左右）。
+- 落地对 UDP 51820 限速 30 Mbps 时：WG 直连上传 27 Mbps，经由隧道 59 Mbps，不受影响。
+- 故障场景：经由节点不存在（#999），或 Vision 节点配合落地端口 443，均为 ❌ + `out_reject`、ping 全丢。杀掉 xray 后 ping 全丢，打了标记的包只进 fsswg1，不漏宽带，启动日志报「xray 没有监听经由入站」。经由主节点（`fss_node_current`=560、无前置）走 `out_main`、自定义落地地址 `192.168.51.4:51820`、关掉经由改回直连，三种情况均正常。
+- UDP 灌 300 Mbps 时隧道丢包 97%，结束后立即恢复，不会挂死。
+
+**状态**：⏳ doge.14-beta.27 构建，交付用户（付费定制）实测。
 
 ### 6.4 实施期约定的回溯修订
 

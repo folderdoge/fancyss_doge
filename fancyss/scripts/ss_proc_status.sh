@@ -709,13 +709,14 @@ if false; then
 		else
 			echo "anytls-zig	未运行🔴		socks5"
 		fi
-		local IPT2SOCKS_PID=$(pidof ipt2socks)
-		local IPT2SOCKS_RSS=$(GET_VM_RSS_MULTI ${IPT2SOCKS_PID})
-		local IPT2SOCKS_UPTIME=$(GET_PROC_UPTIME_MULTI ${IPT2SOCKS_PID})
-		if [ -n "${IPT2SOCKS_PID}" ]; then
-			echo "ipt2socks	运行中🟢		透明代理		${IPT2SOCKS_PID}		${IPT2SOCKS_RSS}		${IPT2SOCKS_UPTIME}"
+		# FORK doge.14-beta.28：AnyTLS 主节点的透明代理 / 分流改由 Xray 承担（出口经 anytls-zig），不再用 ipt2socks
+		local XRAY_PID=$(pidof xray)
+		local XRAY_RSS=$(GET_VM_RSS_MULTI ${XRAY_PID})
+		local XRAY_UPTIME=$(GET_PROC_UPTIME_MULTI ${XRAY_PID})
+		if [ -n "${XRAY_PID}" ]; then
+			echo "Xray		运行中🟢		透明代理		${XRAY_PID}		${XRAY_RSS}		${XRAY_UPTIME}"
 		else
-			echo "ipt2socks	未运行🔴		透明代理"
+			echo "Xray	未运行🔴		透明代理"
 		fi
 	# FORK: cut in doge.10, see doc/design/protocol-roadmap.md §2 (Naive type=6 / Tuic type=7)
 	# elif [ "${current_type}" == "6" ]; then

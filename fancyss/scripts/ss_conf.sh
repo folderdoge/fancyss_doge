@@ -433,6 +433,22 @@ download_resv_log(){
 	cp -rf /tmp/upload/${FILE_NAME}.txt /tmp/files/${FILE_NAME}.txt
 }
 
+# FORK doge.14.x: 导出分流规则内容（rule_<id>.txt）到 /tmp/files 供浏览器下载
+download_split_rule(){
+	local rid=$(dbus get ss_split_rule_export_id)
+	dbus remove ss_split_rule_export_id
+	case "${rid}" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	prepare_download_dir
+	rm -f /tmp/files/fss_rule_*.txt
+	if [ -f /koolshare/ss/rules_user/rule_${rid}.txt ]; then
+		cp -f /koolshare/ss/rules_user/rule_${rid}.txt /tmp/files/fss_rule_${rid}.txt
+	else
+		: > /tmp/files/fss_rule_${rid}.txt
+	fi
+}
+
 download_dig_log(){
 	rm -rf /tmp/files
 	rm -rf /koolshare/webs/files
@@ -540,6 +556,10 @@ case $act in
 11)
 	true > ${LOG_FILE}
 	download_dig_log
+	http_response "$1"
+	;;
+rule_export)
+	download_split_rule
 	http_response "$1"
 	;;
 migrate_schema2)

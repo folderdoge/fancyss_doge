@@ -1194,6 +1194,18 @@ function openssHint(itemNum, flag) {
 		statusmenu += "<b><font color='#669900'>用途：</font></b>某些场景不希望国内域名解析到 IPv6。一般无需开启。<br /><br />";
 		statusmenu += "<b><font color='#CC0066'>默认：</font></b>关闭。";
 		_caption = "屏蔽直连域名 IPv6";
+	} else if (itemNum == 223) {
+		width = "600px";
+		statusmenu = "<b>WG 线路 + IP 层分流（真实 Tcping）</b><br /><br />";
+		statusmenu += "<b><font color='#669900'>为什么 tcping 总是很低：</font></b>分流模式下所有 TCP 连接先由路由器上的代理程序接下来，再判断走直连还是代理，所以 tcping 量到的只是到路由器的延迟。<br /><br />";
+		statusmenu += "<b><font color='#669900'>IP 层分流（在 Mode 编辑里开启）：</font></b>把该 Mode 的规则下沉到 iptables 判断——<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>直连</b>：不经代理程序，tcping = 用户→目标 的真实延迟<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>WG 线路</b>：数据包原样进 WireGuard 隧道，tcping = 用户→WG 服务器→目标 的真实延迟<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>代理节点</b>：照旧经代理程序（这类协议原理上无法透传握手，tcping 仍只量到路由器）<br /><br />";
+		statusmenu += "<b><font color='#CC0066'>代价：</font></b>域名规则改按 DNS 解析出的 IP 匹配——只对 DNS 经过路由器的设备有效（设备自己用 DoH / 私人 DNS 时域名规则不命中）；多个网站共用同一个 CDN IP 时会一起命中；域名超过 3 万条的规则（如内置大陆白名单）只按其中的 IP 段匹配。<br /><br />";
+		statusmenu += "<b><font color='#CC0066'>WG 线路：</font></b>粘贴 WireGuard 客户端配置即可（需 388 及以上固件）。线路故障时，走这条线路的流量会被丢弃，不会自动改走直连（插件重启 / 防火墙重载的那几秒与普通代理一样不在保护范围内）。没开 IP 层分流的 Mode 也能选 WG 线路，只是 tcping 不是真实值。<br /><br />";
+		statusmenu += "<b><font color='#669900'>经由节点（线路对 UDP 限速时用）：</font></b>WG 线路里选一个 VMess / VLESS / Trojan 节点后，WG 的包先经该节点（TCP）送到落地，再由落地交给它本机（或指定地址）上的 WG 服务端。里面的 WG 仍是端到端的，tcping 照样是真实值；但路由器要多转发一层，速度上限比直连 WG 低（32 位路由器实测约 50~60 Mbps）。落地需要允许该节点把 UDP 转发到 WG 服务端地址。";
+		_caption = "WG 线路 / IP 层分流";
 	}
 	return overlib(statusmenu, OFFSETX, 30, OFFSETY, 10, RIGHT, STICKY, WIDTH, 'width', CAPTION, _caption, CLOSETITLE, '');
 

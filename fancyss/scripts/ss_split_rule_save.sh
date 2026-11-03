@@ -244,9 +244,16 @@ case "${op}" in
 			# 备份既有文件再替换
 			[ -f "${rule_file}" ] && cp -f "${rule_file}" "${rule_file}.bak" 2>/dev/null
 			mv "${tmp_file}" "${rule_file}"
+		elif [ "${op}" = "update" ] && [ -f "${rule_file}" ]; then
+			# 空 payload + 编辑既有规则：保留原文件不动（前端提示「留空 = 不覆盖」；
+			# 旧版这里直接清空文件 → 只改名字/更新间隔也会把规则内容整个抹掉）。
+			# 要清空规则内容，前端约定输入单个 "#"（走上面的非空分支写入）。
+			# 类型改了却不给新内容 = 旧内容按新类型解释（端口规则绕过端口格式校验），拒绝。
+			_old_slot="$(find_rule_slot_by_id "${target_id}")"
+			_old_kind="$(dbus get ss_split_rule_${_old_slot}_kind 2>/dev/null)"
+			[ "${_old_kind:-host}" != "${kind}" ] && fail "changing kind requires new content" "${REQ_ID}"
 		else
-			# 空 payload：建/留空文件
-			[ -f "${rule_file}" ] && cp -f "${rule_file}" "${rule_file}.bak" 2>/dev/null
+			# 空 payload + 新建规则：建空文件
 			: > "${rule_file}"
 		fi
 

@@ -19,7 +19,8 @@
 #   ss_split_mode_save_block_quic        = "0" | "1"
 #   ss_split_mode_save_apply_blackwhite  = "0" | "1"
 #   ss_split_mode_save_dns_mode          = "split" | "global" | "remote"
-#   ss_split_mode_save_default_action    = "direct" | "proxy_main" | "proxy_node:<N>" | "proxy_chain:<F>:<L>"
+#   ss_split_mode_save_ip_layer          = "0" | "1"（FORK doge.14.x IP 层分流；空 = 0，兼容旧前端）
+#   ss_split_mode_save_default_action    = "direct" | "proxy_main" | "proxy_node:<N>" | "proxy_chain:<F>:<L>" | "wg:<W>"
 #                                          （注意：default_action 不允许 "reject"，详见 validate_action）
 #   ss_split_mode_save_rule_count        = <0~64>
 #   ss_split_mode_save_rules_b64         = base64(JSON array of {rid, action})；空 = "[]"
@@ -52,6 +53,7 @@ TMP_UDP_KEY="ss_split_mode_save_udp_proxy"
 TMP_QUIC_KEY="ss_split_mode_save_block_quic"
 TMP_BW_KEY="ss_split_mode_save_apply_blackwhite"
 TMP_DNS_KEY="ss_split_mode_save_dns_mode"
+TMP_IPL_KEY="ss_split_mode_save_ip_layer"
 TMP_DEFACT_KEY="ss_split_mode_save_default_action"
 TMP_RCOUNT_KEY="ss_split_mode_save_rule_count"
 TMP_RULES_KEY="ss_split_mode_save_rules_b64"
@@ -71,6 +73,7 @@ cleanup_tmp() {
 	dbus remove ${TMP_QUIC_KEY} >/dev/null 2>&1
 	dbus remove ${TMP_BW_KEY} >/dev/null 2>&1
 	dbus remove ${TMP_DNS_KEY} >/dev/null 2>&1
+	dbus remove ${TMP_IPL_KEY} >/dev/null 2>&1
 	dbus remove ${TMP_DEFACT_KEY} >/dev/null 2>&1
 	dbus remove ${TMP_RCOUNT_KEY} >/dev/null 2>&1
 	dbus remove ${TMP_RULES_KEY} >/dev/null 2>&1
@@ -170,6 +173,14 @@ validate_action() {
 			[ "${fid}" -lt 1 ] && fail "${field} proxy_chain front id must be >= 1" "${REQ_ID}"
 			[ "${lid}" -lt 1 ] && fail "${field} proxy_chain landing id must be >= 1" "${REQ_ID}"
 			;;
+		wg:*)
+			# FORK doge.14.x WG 线路：id 1~255（fwmark 第 22~29 位，见 ss_wg_line.sh）
+			local wid="${act#wg:}"
+			case "${wid}" in
+				''|*[!0-9]*) fail "${field} wg line id invalid: '${wid}'" "${REQ_ID}";;
+			esac
+			{ [ "${wid}" -lt 1 ] || [ "${wid}" -gt 255 ]; } && fail "${field} wg line id must be 1~255" "${REQ_ID}"
+			;;
 		*)
 			fail "${field} unknown encoding: '${act}'" "${REQ_ID}"
 			;;
@@ -267,6 +278,8 @@ case "${op}" in
 		block_quic="$(dbus get ${TMP_QUIC_KEY} 2>/dev/null)"
 		apply_blackwhite="$(dbus get ${TMP_BW_KEY} 2>/dev/null)"
 		dns_mode="$(dbus get ${TMP_DNS_KEY} 2>/dev/null)"
+		ip_layer="$(dbus get ${TMP_IPL_KEY} 2>/dev/null)"
+		[ -z "${ip_layer}" ] && ip_layer="0"
 		default_action="$(dbus get ${TMP_DEFACT_KEY} 2>/dev/null)"
 		rule_count="$(dbus get ${TMP_RCOUNT_KEY} 2>/dev/null)"
 		rules_b64="$(dbus get ${TMP_RULES_KEY} 2>/dev/null)"
@@ -282,6 +295,7 @@ case "${op}" in
 		validate_01 "${udp_proxy}" "udp_proxy"
 		validate_01 "${block_quic}" "block_quic"
 		validate_01 "${apply_blackwhite}" "apply_blackwhite"
+		validate_01 "${ip_layer}" "ip_layer"
 		case "${dns_mode}" in
 			split|global|remote) ;;
 			*) fail "dns_mode must be 'split', 'global' or 'remote' (got '${dns_mode}')" "${REQ_ID}" ;;
@@ -315,7 +329,7 @@ case "${op}" in
 		esac
 		slot=$((count + 1))
 
-		# --- 写永久 dbus key (9 个 scalar) ---
+		# --- 写永久 dbus key (10 个 scalar) ---
 		dbus set ss_split_mode_${slot}_id="${target_id}"
 		dbus set ss_split_mode_${slot}_name="${name}"
 		dbus set ss_split_mode_${slot}_builtin="0"
@@ -323,6 +337,7 @@ case "${op}" in
 		dbus set ss_split_mode_${slot}_block_quic="${block_quic}"
 		dbus set ss_split_mode_${slot}_apply_blackwhite="${apply_blackwhite}"
 		dbus set ss_split_mode_${slot}_dns_mode="${dns_mode}"
+		dbus set ss_split_mode_${slot}_ip_layer="${ip_layer}"
 		dbus set ss_split_mode_${slot}_default_action="${default_action}"
 		dbus set ss_split_mode_${slot}_rule_count="${rule_count}"
 
@@ -349,6 +364,8 @@ case "${op}" in
 		block_quic="$(dbus get ${TMP_QUIC_KEY} 2>/dev/null)"
 		apply_blackwhite="$(dbus get ${TMP_BW_KEY} 2>/dev/null)"
 		dns_mode="$(dbus get ${TMP_DNS_KEY} 2>/dev/null)"
+		ip_layer="$(dbus get ${TMP_IPL_KEY} 2>/dev/null)"
+		[ -z "${ip_layer}" ] && ip_layer="0"
 		default_action="$(dbus get ${TMP_DEFACT_KEY} 2>/dev/null)"
 		rules_b64="$(dbus get ${TMP_RULES_KEY} 2>/dev/null)"
 
@@ -356,6 +373,7 @@ case "${op}" in
 		validate_01 "${udp_proxy}" "udp_proxy"
 		validate_01 "${block_quic}" "block_quic"
 		validate_01 "${apply_blackwhite}" "apply_blackwhite"
+		validate_01 "${ip_layer}" "ip_layer"
 		case "${dns_mode}" in
 			split|global|remote) ;;
 			*) fail "dns_mode must be 'split', 'global' or 'remote' (got '${dns_mode}')" "${REQ_ID}" ;;
@@ -367,6 +385,7 @@ case "${op}" in
 		dbus set ss_split_mode_${slot}_block_quic="${block_quic}"
 		dbus set ss_split_mode_${slot}_apply_blackwhite="${apply_blackwhite}"
 		dbus set ss_split_mode_${slot}_dns_mode="${dns_mode}"
+		dbus set ss_split_mode_${slot}_ip_layer="${ip_layer}"
 		dbus set ss_split_mode_${slot}_default_action="${default_action}"
 
 		if [ "${builtin}" = "1" ]; then
@@ -549,13 +568,13 @@ case "${op}" in
 		done
 
 		# --- slot shift：把 slot+1..count 整体下移一格 ---
-		# 字段集：9 个 scalar + 每个 slot 的 rule list（按快照 rule_count）
+		# 字段集：10 个 scalar + 每个 slot 的 rule list（按快照 rule_count）
 		s="${slot}"
 		while [ "${s}" -lt "${count}" ]; do
 			next=$((s + 1))
 			# 9 个 scalar 全部 shift（包括 builtin / id 等所有字段；始终 dbus set，
 			# 即使值为空字符串——与 ss_split_rule_save.sh C-CRIT-5 同语义）
-			for f in id name builtin udp_proxy block_quic apply_blackwhite dns_mode default_action rule_count; do
+			for f in id name builtin udp_proxy block_quic apply_blackwhite dns_mode ip_layer default_action rule_count; do
 				val="$(dbus get ss_split_mode_${next}_${f} 2>/dev/null)"
 				dbus set ss_split_mode_${s}_${f}="${val}"
 			done
@@ -577,7 +596,7 @@ case "${op}" in
 
 		# --- 删最后一个槽位的残余 ---
 		# 9 个 scalar
-		for f in id name builtin udp_proxy block_quic apply_blackwhite dns_mode default_action rule_count; do
+		for f in id name builtin udp_proxy block_quic apply_blackwhite dns_mode ip_layer default_action rule_count; do
 			dbus remove ss_split_mode_${count}_${f} >/dev/null 2>&1
 		done
 		# 最后一个槽位的 rule list（用其快照 rule_count；

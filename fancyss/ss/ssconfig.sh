@@ -13,6 +13,8 @@ unset FSS_BASE_SKIP_SHUNT_SOURCE
 # 与 Impl-ss_split_node_outbound.sh subagent 协同；未部署时 generate_xray_json_split
 # 内有 graceful fallback（仍走 out_main 兜底，不会让 ssconfig.sh restart 挂掉）。
 [ -f /koolshare/scripts/ss_split_node_outbound.sh ] && . /koolshare/scripts/ss_split_node_outbound.sh
+# FORK doge.14.x: WG 线路（内核 WireGuard）+ Mode 级「IP 层分流」helper（详见该文件头注释 / 合同 §6.3 D45）
+[ -f /koolshare/scripts/ss_wg_line.sh ] && . /koolshare/scripts/ss_wg_line.sh
 NEW_PATH=$(echo $PATH|tr ':' '\n'|sed '/opt/d;/mmc/d'|awk '!a[$0]++'|tr '\n' ':'|sed '$ s/:$//')
 export PATH=${NEW_PATH}
 #-----------------------------------------------
@@ -36,6 +38,9 @@ LINUX_VER=$(uname -r|awk -F"." '{print $1$2}')
 
 # 分流架构 per-Mode TPROXY/REDIRECT 端口基址（详见 split-routing-architecture.md §5.1）
 SS_SPLIT_PORT_BASE="13333"
+# FORK doge.14-beta.28：AnyTLS 主节点改由 xray 统一做分流，anytls-zig 退到这个本地 socks 端口当 out_main 的上游
+#（23456 留给 xray 自己的 socks 入站，chinadns 走代理的 DNS 仍连 23456）
+FSS_ANYTLS_SOCKS_PORT="23457"
 # FORK doge.14-beta.8 启动提速：xray geosite/geoip 共享资源目录（install 已部署 .dat 到此）。
 # 内置大表规则（chnlist→geosite:cn+geoip:cn / gfwlist→geosite:gfw）改发"引用"而非内联 11 万行，
 # xray 启动只加载一次共享 .dat，免去每模式 ~3MB JSON 内联 + 每模式 awk 生成（详见 split-routing-implementation.md §6.3 D30）。
@@ -1248,6 +1253,7 @@ restore_conf() {
 	rm -f /jffs/configs/dnsmasq.d/ss_host.conf
 	rm -f /jffs/configs/dnsmasq.d/ss_server.conf
 	rm -f /jffs/configs/dnsmasq.d/ss_domain.conf
+	rm -f /jffs/configs/dnsmasq.d/fss_iplayer.conf
 	rm -f /jffs/scripts/dnsmasq.postconf
 	rm -f /jffs/scripts/dnsmasq-sdn.postconf
 	rm -f /tmp/custom.conf
@@ -2036,7 +2042,10 @@ __start_one_dns_front() {
 		[ -n "${_op}" ] && kill -9 "${_op}" 2>/dev/null
 		rm -f "${pidf}"
 	fi
-	dnsmasq --conf-file=/dev/null --port="${port}" \
+	# FORK doge.14.x: IP 层分流的 dnsmasq ipset 配置（只含 ipset= 行）；没有时仍用 /dev/null 隔离 /etc/dnsmasq.conf
+	local _conf="/dev/null"
+	[ -s /tmp/fss_iplayer_dnsmasq.conf ] && _conf="/tmp/fss_iplayer_dnsmasq.conf"
+	dnsmasq --conf-file="${_conf}" --port="${port}" \
 		--listen-address=127.0.0.1 \
 		--bind-interfaces \
 		--no-resolv --no-poll --no-hosts --no-negcache \
@@ -3722,6 +3731,15 @@ ss_split_action_to_tag() {
 		local lid="${rest#*:}"
 		echo "out_chain_${fid}_${lid}"
 		;;
+	wg:*)
+		# FORK doge.14.x WG 线路：线路已不存在（被删）→ out_reject，fail-closed 不漏到直连/代理
+		local wid="${action#wg:}"
+		if type fss_wg_line_exists >/dev/null 2>&1 && fss_wg_line_exists "${wid}"; then
+			echo "out_wg_${wid}"
+		else
+			echo "out_reject"
+		fi
+		;;
 	*)
 		echo "out_main"
 		;;
@@ -3863,6 +3881,7 @@ generate_xray_json_split() {
 	local node_outbounds_to_build=""
 	local chain_outbounds_to_build=""
 	local chain_fronts_to_build=""
+	local wg_outbounds_to_build=""
 
 	# 内嵌 helper：注册 tag 到 build 集合（按形态分桶）
 	__split_register_outbound_tag() {
@@ -3889,6 +3908,12 @@ generate_xray_json_split() {
 				esac
 			fi
 			;;
+		out_wg_*)
+			case " ${wg_outbounds_to_build} " in
+			*" ${_tag} "*) : ;;
+			*) wg_outbounds_to_build="${wg_outbounds_to_build} ${_tag}" ;;
+			esac
+			;;
 		esac
 	}
 
@@ -3912,7 +3937,7 @@ generate_xray_json_split() {
 		local dtag=$(ss_split_action_to_tag "${da}")
 		# 兜底未识别的 default_action（空串等）→ out_main
 		case "${dtag}" in
-		out_direct|out_reject|out_main|out_node_*|out_chain_*) : ;;
+		out_direct|out_reject|out_main|out_node_*|out_chain_*|out_wg_*) : ;;
 		*) dtag="out_main" ;;
 		esac
 		case " ${actions_seen} " in
@@ -3921,6 +3946,69 @@ generate_xray_json_split() {
 		esac
 		__split_register_outbound_tag "${dtag}"
 	done
+
+	# 2b. FORK doge.14.x WG 线路「经由节点」（详见 ss_wg_line.sh 经由节点一节 / 合同 D46）：
+	#     每条经由线路一个 UDP 入站 wgvia_<id>（127.0.0.1:14000+id，固定转发到落地上的 WG 服务端），
+	#     路由到所选节点的出站。经由主节点时直接用 out_main（主节点的完整配置，含 REALITY / 前置节点）；
+	#     其它节点按 out_node_<X> 构建，构建失败时下面 4d 改走 out_reject（不改走主节点、不漏到直连）。
+	#     列表项格式：<线路id>|<出站tag>|<落地主机:端口>
+	local wgvia_list=""
+	if type fss_wg_via_node >/dev/null 2>&1; then
+		local _vid=""
+		for _vid in $(fss_wg_line_ids); do
+			local _vnode=$(fss_wg_via_node "${_vid}")
+			[ -n "${_vnode}" ] || continue
+			local _vtarget=$(fss_wg_via_target "${_vid}")
+			if [ -z "${_vtarget}" ]; then
+				echo_date "❌ WG 线路 #${_vid}: 落地 WG 地址格式错误（应为 主机:端口），该线路不可用（流量丢弃）"
+				continue
+			fi
+			local _vtype=$(fss_get_node_field_plain "${_vnode}" type 2>/dev/null)
+			local _vtag="out_node_${_vnode}" _vbad="" _vflow="" _vnet=""
+			case "${_vtype}" in
+			3|4|5)
+				[ "${_vnode}" = "${main_node_id}" ] && _vtag="out_main"
+				# VLESS Vision 流控、VMess 主节点开 Mux 时 xray 拒绝转发 UDP 443（XTLS rejected UDP/443）
+				if [ "${_vtarget##*:}" = "443" ]; then
+					_vflow=$(fss_get_node_field_plain "${_vnode}" xray_flow 2>/dev/null)
+					# 主节点出站由 creat_vless_json 生成：无加密且（非 vless 或 encryption=none）时实际不带 flow
+					if [ "${_vtag}" = "out_main" ] && [ "$(fss_get_node_field_plain "${_vnode}" xray_network_security 2>/dev/null)" != "tls" ] && [ "$(fss_get_node_field_plain "${_vnode}" xray_network_security 2>/dev/null)" != "reality" ]; then
+						local _vprot=$(fss_get_node_field_plain "${_vnode}" xray_prot 2>/dev/null) _venc=$(fss_get_node_field_plain "${_vnode}" xray_encryption 2>/dev/null)
+						{ [ "${_vprot:-vless}" != "vless" ] || [ "${_venc:-none}" = "none" ]; } && _vflow=""
+					fi
+					case "${_vflow}" in
+					xtls-rprx-vision-udp443) : ;;
+					*vision*) _vbad="VLESS Vision 流控" ;;
+					esac
+					[ "${_vtag}" = "out_main" ] && [ "${_vtype}" = "3" ] && [ "$(fss_get_node_field_plain "${_vnode}" v2ray_mux_enable 2>/dev/null)" = "1" ] && _vbad="Mux 多路复用"
+				fi
+				if [ -n "${_vbad}" ]; then
+					echo_date "❌ WG 线路 #${_vid}: 经由节点 #${_vnode} 开了${_vbad}，不转发 UDP 443 端口，该线路不可用（流量丢弃）。请把落地 WG 端口改成 443 以外的端口"
+					_vtag="out_reject"
+				elif [ "${_vtag}" = "out_main" ]; then
+					# 主节点按完整配置连接：前置是 Hysteria2、或传输本身走 UDP（mKCP / QUIC）时外层仍是 UDP
+					case "${_vtype}" in 3) _vnet=$(fss_get_node_field_plain "${_vnode}" v2ray_network 2>/dev/null) ;; 4) _vnet=$(fss_get_node_field_plain "${_vnode}" xray_network 2>/dev/null) ;; esac
+					if [ -n "${main_front_id}" ] && [ "$(fss_get_node_field_plain "${main_front_id}" type 2>/dev/null)" = "8" ]; then
+						echo_date "⚠️ WG 线路 #${_vid}: 经由的主节点使用 Hysteria2 前置，外层仍是 UDP，绕不开线路对 UDP 的限速"
+					elif [ "${_vnet}" = "kcp" ] || [ "${_vnet}" = "quic" ]; then
+						echo_date "⚠️ WG 线路 #${_vid}: 经由的主节点传输方式是 ${_vnet}（UDP），绕不开线路对 UDP 的限速"
+					fi
+				fi
+				;;
+			'')
+				echo_date "❌ WG 线路 #${_vid}: 经由节点 #${_vnode} 不存在（可能已被删除），该线路不可用（流量丢弃）"
+				_vtag="out_reject"
+				;;
+			*)
+				# SS / Hysteria2 的 UDP 仍以 UDP 发出，绕不开 UDP 限速
+				echo_date "❌ WG 线路 #${_vid}: 经由节点 #${_vnode} 不是 VMess / VLESS / Trojan 节点，该线路不可用（流量丢弃）"
+				_vtag="out_reject"
+				;;
+			esac
+			case "${_vtag}" in out_node_*) __split_register_outbound_tag "${_vtag}" ;; esac
+			wgvia_list="${wgvia_list} ${_vid}|${_vtag}|${_vtarget}"
+		done
+	fi
 
 	# 3. 用 jq 重写 inbounds + outbounds + routing
 	# 3a. inbounds：保留 socks 入站(:23456) 与可能存在的 DNS-relay 入站；
@@ -3960,6 +4048,16 @@ EOF
 		active_mode_ports="${active_mode_ports} ${mi}:${mid}:${port}"
 		m_index=$((m_index + 1))
 	done
+	# FORK doge.14.x WG 经由节点入站：只听本机，不嗅探（内容是 WG 密文）
+	local _wv=""
+	for _wv in ${wgvia_list}; do
+		local _wv_id="${_wv%%|*}"
+		local _wv_target="${_wv##*|}"
+		if [ "${sniff_first}" = "1" ]; then sniff_first=0; else sniff_blocks="${sniff_blocks},"; fi
+		sniff_blocks="${sniff_blocks}$(jq -n -c --arg tag "wgvia_${_wv_id}" --argjson port "$(fss_wg_via_port "${_wv_id}")" \
+			--arg addr "${_wv_target%:*}" --argjson dport "${_wv_target##*:}" \
+			'{tag: $tag, listen: "127.0.0.1", port: $port, protocol: "dokodemo-door", settings: {address: $addr, port: $dport, network: "udp"}}')"
+	done
 	sniff_blocks="${sniff_blocks}]"
 
 	# 3b. outbounds 去重：保留基线 outbounds[0] 作为 out_main；追加 direct / reject
@@ -3983,6 +4081,12 @@ EOF
 		printf '%s' "${rule_json}" >> "${routing_rules_file}"
 	}
 
+	# FORK doge.14.x WG 经由节点：入站 wgvia_<id> 全部交给所选节点
+	for _wv in ${wgvia_list}; do
+		local _wv_rest="${_wv#*|}"
+		__split_emit_rule "$(jq -n -c --arg tag "wgvia_${_wv%%|*}" --arg ob "${_wv_rest%%|*}" '{type: "field", inboundTag: [$tag], outboundTag: $ob}')"
+	done
+
 	# 每个 active Mode 一组规则
 	for mi in ${active_indices}; do
 		local mid=$(dbus get ss_split_mode_${mi}_id 2>/dev/null)
@@ -3992,7 +4096,7 @@ EOF
 		# doge.13 beta D12: 不再 collapse 到 out_main；按真实 tag emit。
 		# 兜底只对 dtag 不识别的情况（空 / 异常），不影响 node/chain tag。
 		case "${dtag}" in
-		out_direct|out_reject|out_main|out_node_*|out_chain_*) : ;;
+		out_direct|out_reject|out_main|out_node_*|out_chain_*|out_wg_*) : ;;
 		*) dtag="out_main" ;;
 		esac
 
@@ -4075,7 +4179,7 @@ EOF
 			local rtag=$(ss_split_action_to_tag "${act}")
 			# doge.13 beta D12: 不再 collapse 到 out_main；按真实 tag emit。
 			case "${rtag}" in
-			out_direct|out_reject|out_main|out_node_*|out_chain_*) : ;;
+			out_direct|out_reject|out_main|out_node_*|out_chain_*|out_wg_*) : ;;
 			*) rtag="out_main" ;;
 			esac
 
@@ -4254,12 +4358,37 @@ EOF
 		fi
 	fi
 
+	# 4e. FORK doge.14.x WG 线路出站：freedom + sockopt.mark，内核按 fwmark 策略路由进对应 WG 接口。
+	# 用于未开 IP 层分流的 Mode 里的 WG 动作，以及 IP 层 Mode 交给 xray 后按域名命中 WG 规则的流量。
+	local _wtag=""
+	for _wtag in ${wg_outbounds_to_build}; do
+		local _wid="${_wtag#out_wg_}"
+		local _wob_file="/tmp/fss_split_wg_${_wid}.$$.json"
+		# mark 与 ss_wg_line.sh::fss_wg_mark 一致（id << 22）；只有 IPv4 策略路由，故 UseIPv4，
+		# 免得远程 DNS Mode（目标是域名）解析出 AAAA 后带着标记走 IPv6 主路由表直连出去。
+		[ "${_wid}" -ge 1 ] 2>/dev/null && type __fss_wg_ensure_failclosed >/dev/null 2>&1 && __fss_wg_ensure_failclosed "${_wid}"
+		jq -n --arg tag "${_wtag}" --argjson mark "$((_wid * 4194304))" \
+			'{tag: $tag, protocol: "freedom", settings: {domainStrategy: "UseIPv4"}, streamSettings: {sockopt: {mark: $mark}}}' \
+			> "${_wob_file}" 2>/dev/null
+		__split_append_outbound "${_wob_file}" "${_wtag}"
+		rm -f "${_wob_file}" >/dev/null 2>&1
+	done
+
 	# 4d. fallback_tags 处理：把 routing_rules_file 里失败 tag 的 outboundTag 改成 out_main
 	if [ -n "${fallback_tags}" ]; then
 		local _fb_tmp="/tmp/fss_split_routing_fb.$$.json"
 		# 构造 jq 的 fallback set
 		local _fb_jq_args=""
-		local _fb_jq_filter='map(if (.outboundTag as $t | $fbset | index($t)) then .outboundTag = "out_main" else . end)'
+		# WG 经由入站例外：改走主节点只会连到别的落地，直接 out_reject（流量丢弃、不漏到直连）
+		local _fb_jq_filter='map(if (.outboundTag as $t | $fbset | index($t)) then (if ((.inboundTag // [])[0] // "" | startswith("wgvia_")) then .outboundTag = "out_reject" else .outboundTag = "out_main" end) else . end)'
+		for _wv in ${wgvia_list}; do
+			_wv_rest="${_wv#*|}"
+			case " ${fallback_tags} " in
+			*" ${_wv_rest%%|*} "*)
+				echo_date "❌ WG 线路 #${_wv%%|*}: 经由节点出站生成失败，该线路不可用（流量丢弃）。非主节点只支持 tcp/ws/grpc 传输、none/tls 加密，不支持 REALITY / 自定义 JSON；可把该节点设为主节点后再用"
+				;;
+			esac
+		done
 		local _fb_set_json="["
 		local _fb_first=1
 		local _ft=""
@@ -4289,7 +4418,7 @@ EOF
 	           # 导致 chinadns-ng 的 trust-dns 第一个上游 udp://127.0.0.1#1055
 	           # 拿不到响应 → LAN 客户端 DNS 全超时（alpha.8 实地踩到）。
 	           .inbounds = (
-	             [ .inbounds[] | select(.protocol != "dokodemo-door" or ((.tag // "") | startswith("mode_") | not)) ]
+	             [ .inbounds[] | select(.protocol != "dokodemo-door" or ((.tag // "") | (startswith("mode_") or startswith("wgvia_")) | not)) ]
 	             + $sniff
 	           )
 	           # 给主 outbound (originally outbounds[0]) 改 tag 为 out_main
@@ -4373,6 +4502,14 @@ start_xray() {
 			echo 1 >/proc/sys/net/ipv4/tcp_fastopen
 		fi
 	fi
+	start_xray_split_core
+}
+
+# 在基线 /koolshare/ss/xray.json（outbounds[0] = 主节点）上生成分流配置、注入前置节点并启动 xray。
+# FORK doge.14-beta.28：VMess / VLESS / SS 之外，Trojan / Hysteria2 / AnyTLS 主节点也走这里——
+# 之前 start_trojan / start_hy2 直接拿基线启动、start_anytls 只起 ipt2socks，各 Mode 的透明代理入站
+# 都不生成，分流整体不生效（Hysteria2 主节点的前置节点也一直没注入）。
+start_xray_split_core() {
 	# FORK doge.12 alpha: 在 split 路径下用新生成器改造基线 xray.json
 	# rules_user 目录不存在时自动 mkdir 兜底——install.sh 的 seed_rules_user_dir
 	# 是 install-time 一次性，被 migrate_split_routing_v1 的 idempotent 守卫保护，
@@ -4531,12 +4668,8 @@ start_trojan(){
 		fi
 	fi
 
-	echo_date "开启Xray主进程，用以运行trojan协议节点..."
-	cd /koolshare/bin
-	# 链式代理（前置节点）注入
-	type fss_chain_apply >/dev/null 2>&1 && fss_chain_apply "$TROJAN_CONFIG_FILE"
-	run_bg /koolshare/bin/xray run -c $TROJAN_CONFIG_FILE
-	detect_running_status3 xray 23456 0 force
+	echo_date "使用Xray运行trojan协议节点..."
+	start_xray_split_core
 }
 
 creat_hy2_json(){
@@ -4712,10 +4845,8 @@ start_hy2(){
 		fi
 	fi
 
-	echo_date "开启Xray主进程，用以运行hysteria2协议节点..."
-	cd /koolshare/bin
-	run_bg /koolshare/bin/xray run -c $HY2_CONFIG_FILE
-	detect_running_status3 xray 23456 0 force
+	echo_date "使用Xray运行hysteria2协议节点..."
+	start_xray_split_core
 }
 
 
@@ -4854,6 +4985,32 @@ anytls_hostport() {
 	esac
 }
 
+# FORK doge.14-beta.28：AnyTLS 主节点的 xray 基线配置。入站与其它协议的基线一致（socks 23456 + 透明代理 3333），
+# outbounds[0] 为 socks → 本机 anytls-zig（FSS_ANYTLS_SOCKS_PORT），由 start_xray_split_core 在其上生成分流。
+# anytls-zig 只做 TCP（socks CONNECT），经它的 UDP 走不通——与之前一样（proxy_core_supports_udp 对 9 返回不支持）。
+creat_anytls_json(){
+	local cfg="/koolshare/ss/xray.json"
+	echo_date "创建AnyTLS节点的Xray配置文件到${cfg}（出口为本机 anytls-zig 127.0.0.1:${FSS_ANYTLS_SOCKS_PORT}）"
+	rm -f "${cfg}"
+	if ! jq -n --argjson port "${FSS_ANYTLS_SOCKS_PORT}" '{
+		log: {access: "none", error: "none", loglevel: "none"},
+		inbounds: [
+			{port: 23456, listen: "127.0.0.1", protocol: "socks", settings: {auth: "noauth", udp: true, ip: "127.0.0.1"}},
+			{listen: "0.0.0.0", port: 3333, protocol: "dokodemo-door", settings: {network: "tcp,udp", followRedirect: true}}
+		],
+		outbounds: [
+			{protocol: "socks", settings: {servers: [{address: "127.0.0.1", port: $port}]}}
+		]
+	}' > "${cfg}" 2>/dev/null || [ ! -s "${cfg}" ]; then
+		echo_date "错误：生成AnyTLS的Xray配置文件失败！"
+		close_in_five flag
+	fi
+	if ! append_xray_ipv6_tproxy_inbound "${cfg}"; then
+		echo_date "错误：追加IPv6透明代理入口到Xray配置文件失败！"
+		close_in_five flag
+	fi
+}
+
 start_anytls(){
 	local ret=""
 	local server_addr=""
@@ -4902,17 +5059,16 @@ start_anytls(){
 		verify_arg="--verify"
 	fi
 
-	echo_date "开启ipt2socks进程..."
-	run_bg ipt2socks -p 23456 -l 3333 -b 0.0.0.0 -B :: -n 10000 -R
-	detect_running_status2 ipt2socks 23456
-
-	echo_date "开启AnyTLS客户端进程..."
+	echo_date "开启AnyTLS客户端进程（本地 socks 127.0.0.1:${FSS_ANYTLS_SOCKS_PORT}）..."
 	if [ -n "${ss_basic_anytls_sni}" ]; then
-		run_bg /koolshare/bin/anytls-zig -server "${server_addr}" --password-file "${pass_file}" -l 127.0.0.1:23456 -sni "${ss_basic_anytls_sni}" "${verify_arg}"
+		run_bg /koolshare/bin/anytls-zig -server "${server_addr}" --password-file "${pass_file}" -l 127.0.0.1:${FSS_ANYTLS_SOCKS_PORT} -sni "${ss_basic_anytls_sni}" "${verify_arg}"
 	else
-		run_bg /koolshare/bin/anytls-zig -server "${server_addr}" --password-file "${pass_file}" -l 127.0.0.1:23456 "${verify_arg}"
+		run_bg /koolshare/bin/anytls-zig -server "${server_addr}" --password-file "${pass_file}" -l 127.0.0.1:${FSS_ANYTLS_SOCKS_PORT} "${verify_arg}"
 	fi
-	detect_running_status3 anytls-zig 23456 1 force
+	detect_running_status3 anytls-zig ${FSS_ANYTLS_SOCKS_PORT} 1 force
+	# FORK doge.14-beta.28：分流（各 Mode 透明代理入站 / 规则）统一由 xray 做，出口经上面的 anytls-zig
+	echo_date "使用Xray运行AnyTLS节点的分流..."
+	start_xray_split_core
 }
 
 write_cron_job() {
@@ -5020,6 +5176,8 @@ flush_ipset_split() {
 		done
 	fi
 	ip route del local 0.0.0.0/0 dev lo table 310 >/dev/null 2>&1
+	# FORK doge.14.x: IP 层分流集合 + dnsmasq ipset 配置（防火墙重载 start_nat 不走这里，集合得以保留）
+	type fss_iplayer_destroy_ipsets >/dev/null 2>&1 && fss_iplayer_destroy_ipsets
 	return 0
 }
 
@@ -5684,6 +5842,10 @@ flush_iptables() {
 		flush_iptables_legacy_table ip6tables filter "SHADOWSOCKS6" "清除ip6tables filter规则..."
 	fi
 
+	# FORK doge.14.x: IP 层分流链 + WG 防火墙规则（SHADOWSOCKS 对 FSS_ML_* 的引用上面已删）
+	type fss_iplayer_flush_iptables >/dev/null 2>&1 && fss_iplayer_flush_iptables
+	type fss_wg_flush_iptables >/dev/null 2>&1 && fss_wg_flush_iptables
+
 	local ip6_rule_exist=$(ip -6 rule show 2>/dev/null | grep "lookup 310" | grep -c 310)
 	if [ -n "${ip6_rule_exist}" ]; then
 		until [ "${ip6_rule_exist}" == "0" ]; do
@@ -6085,6 +6247,13 @@ load_iptables_split() {
 			if [ "${user_block_quic}" = "1" ]; then
 				append_if_not_exists mangle -A SHADOWSOCKS -i "${default_iface}" -p udp --dport 443 ${source_rule} -j DROP
 			fi
+			if type fss_iplayer_mode_enabled >/dev/null 2>&1 && fss_iplayer_mode_enabled "${user_mode}" && fss_iplayer_ensure_mode "${user_mode}"; then
+				# FORK doge.14.x IP 层分流：该设备整条规则链在 FSS_ML_<mode> 里判定（直连 / WG 不进 xray）。
+				# 链里直连会 RETURN 回到这里，紧跟的设备 RETURN 收尾，不会落到后面别的设备 / 默认规则。
+				append_if_not_exists mangle -A SHADOWSOCKS ${source_rule} -j FSS_ML_${user_mode}
+				append_if_not_exists mangle -A SHADOWSOCKS ${source_rule} -j RETURN
+				continue
+			fi
 			# TCP 走 TPROXY (mangle)
 			append_if_not_exists mangle -A SHADOWSOCKS -p tcp ${source_rule} -j TPROXY --tproxy-mark 0x07/0x07 --on-port "${user_port}"
 			# UDP TPROXY 仅在 udp_proxy=1 时加；否则该设备 UDP 走原生路由（直连）。
@@ -6104,9 +6273,14 @@ load_iptables_split() {
 	if [ "${default_block_quic}" = "1" ]; then
 		append_if_not_exists mangle -A SHADOWSOCKS -i "${default_iface}" -p udp --dport 443 -j DROP
 	fi
-	append_if_not_exists mangle -A SHADOWSOCKS -p tcp -j TPROXY --tproxy-mark 0x07/0x07 --on-port "${default_port}"
-	if [ "${default_udp_proxy}" = "1" ]; then
-		append_if_not_exists mangle -A SHADOWSOCKS -p udp -j TPROXY --tproxy-mark 0x07/0x07 --on-port "${default_port}"
+	if type fss_iplayer_mode_enabled >/dev/null 2>&1 && fss_iplayer_mode_enabled "${default_mid}" && fss_iplayer_ensure_mode "${default_mid}"; then
+		# FORK doge.14.x IP 层分流（默认设备）：本条即 SHADOWSOCKS 链尾，链里 RETURN 后直接离开
+		append_if_not_exists mangle -A SHADOWSOCKS -j FSS_ML_${default_mid}
+	else
+		append_if_not_exists mangle -A SHADOWSOCKS -p tcp -j TPROXY --tproxy-mark 0x07/0x07 --on-port "${default_port}"
+		if [ "${default_udp_proxy}" = "1" ]; then
+			append_if_not_exists mangle -A SHADOWSOCKS -p udp -j TPROXY --tproxy-mark 0x07/0x07 --on-port "${default_port}"
+		fi
 	fi
 
 	# 挂到 PREROUTING (mangle)
@@ -6154,6 +6328,9 @@ load_iptables_split() {
 			append_if_not_exists nat -A PREROUTING -i "br${VLAN_INDEX}" -j SHADOWSOCKS_DNS_${VLAN_INDEX}
 		done
 	fi
+
+	# FORK doge.14.x: WG 线路配套防火墙规则（地址伪装 / MSS 钳制 / 放行转发）
+	type fss_wg_load_iptables >/dev/null 2>&1 && fss_wg_load_iptables
 
 	echo_date "✅ split iptables 装配完成 (default_mode=${default_mid} default_port=${default_port} default_dns_port=${default_dns_port})"
 	echo_date "---------------------------------------------------------------"
@@ -7208,6 +7385,8 @@ disable_ss() {
 	# 避免关插件后端口/pid 残留或被 watchdog 重起。
 	stop_dns_redirect_fronts
 	stop_dnsmasq_lan_listener
+	# FORK doge.14.x: 删除 WG 线路接口与策略路由
+	type fss_wg_stop_all >/dev/null 2>&1 && fss_wg_stop_all
 	rm -rf /tmp/upload/fancyss_node_name.txt
 	dbus remove ss_basic_tri_reboot_time
 	dbus remove ss_basic_server_resolv
@@ -7247,6 +7426,12 @@ apply_ss() {
 	# doge.14: 分流唯一路径；不再创建旧版 ipset 大全（chnlist/chnroute/...），
 	# load_iptables_split 自己创建 ignlist_minimal。
 	create_dnsmasq_conf
+	# FORK doge.14.x: IP 层分流的集合 + dnsmasq ipset 配置须在下面任何一次 dnsmasq 重启之前就绪；
+	# DNS 重试前端是幂等起（端口在听就跳过），先停掉，让它后面带着新配置重起。
+	if type fss_iplayer_prepare >/dev/null 2>&1; then
+		fss_iplayer_prepare
+		stop_dns_redirect_fronts
+	fi
 	# FORK doge.12 alpha: split 路径下白/黑名单数据由 generate_xray_json_split 内联消费，
 	# 不再写入 ipset；但 add_white_black 还会做一些 /tmp 文件准备工作（chinadns 用），
 	# 在 ss_basic_dns_serverx=1 时被分流 DNS 实例间接依赖，保留调用。
@@ -7259,6 +7444,7 @@ apply_ss() {
 	[ "${ss_basic_type}" == "4" ] && creat_vless_json
 	[ "${ss_basic_type}" == "5" ] && creat_trojan_json
 	[ "${ss_basic_type}" == "8" ] && creat_hy2_json
+	[ "${ss_basic_type}" == "9" ] && creat_anytls_json
 
 	local bootstrap_dns_first="0"
 	if should_bootstrap_dns_before_proxy; then
@@ -7288,6 +7474,8 @@ apply_ss() {
 	fi
 
 	get_proxy_server_ip
+	# FORK doge.14.x: WG 线路（策略路由 + 内核接口）须在 iptables 打标记之前就绪
+	type fss_wg_start_all >/dev/null 2>&1 && fss_wg_start_all
 	load_iptables
 	# FORK doge.14.x: 二次确认卫星 dnsmasq(65355)。上面 start_dns_x 起卫星时，固件异步的
 	# service restart_dnsmasq 其 killall dnsmasq 可能晚一步把卫星误杀（chinadns group lan/

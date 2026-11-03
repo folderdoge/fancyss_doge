@@ -16,6 +16,11 @@ perpare(){
 	[ -n "$(cat ${CONFIG}|grep servers-file)" ] && sed -i '/servers-file/d' ${CONFIG}
 	[ -n "$(cat ${CONFIG}|grep resolv-file)" ] && sed -i '/resolv-file/d' ${CONFIG}
 	
+	# FORK doge.14.x: 清掉本插件指向 /tmp 的失效软链（路由器重启后 /tmp 清空，软链悬空）。只动本插件自己的文件名。
+	for _f in /jffs/configs/dnsmasq.d/custom.conf /jffs/configs/dnsmasq.d/fss_iplayer.conf; do
+		[ -L "${_f}" ] && [ ! -e "${_f}" ] && rm -f "${_f}"
+	done
+
 	# add config
 	[ -z "$(cat ${CONFIG}|grep conf-dir=)" ] && echo "conf-dir=/jffs/configs/dnsmasq.d" >>${CONFIG}
 }
