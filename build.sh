@@ -438,6 +438,7 @@ gen_folder(){
 		rm -rf ./shadowsocks/bin/anytls-zig
 		rm -rf ./shadowsocks/bin/ipt2socks
 		rm -rf ./shadowsocks/bin/haveged
+		rm -rf ./shadowsocks/bin/udp2raw
 
 		# remove scripts
 		rm -rf ./shadowsocks/scripts/ss_v2ray.sh

@@ -779,6 +779,12 @@ if false; then
 		fi
 	fi
 
+	# FORK doge.14-beta.28：WG 线路的 udp2raw 伪装（只在有线路启用时出现）
+	local U2R_PID=$(pidof udp2raw)
+	if [ -n "${U2R_PID}" ];then
+		echo "udp2raw		运行中🟢		WG伪装TCP	${U2R_PID}		$(GET_VM_RSS_MULTI ${U2R_PID})		$(GET_PROC_UPTIME_MULTI ${U2R_PID})"
+	fi
+
 	status_tool_mode="$(GET_STATUS_TOOL_MODE)"
 	if [ -n "${status_tool_mode}" ]; then
 		STATUS_TOOL_PID="$(GET_STATUS_TOOL_PID "${status_tool_mode}")"
@@ -847,6 +853,9 @@ ECHO_VERSION(){
 	# 	fi
 		if [ -x "/koolshare/bin/anytls-zig" ];then
 			print_bin_version_line "anytls-zig" "$(get_zig_tool_version /koolshare/bin/anytls-zig)" "fancyss Zig / AnyTLS 客户端"
+		fi
+		if [ -x "/koolshare/bin/udp2raw" ];then
+			printf '%-16s %-16s %s\n' "udp2raw" "$(run /koolshare/bin/udp2raw -h 2>&1|sed -n 's/.*git version:\([0-9a-f]*\).*/\1/p'|head -n1)" "https://github.com/wangyu-/udp2raw"
 		fi
 		if [ -x "/koolshare/bin/ipt2socks" ];then
 			printf '%-16s %-16s %s\n' "ipt2socks" "$(run /koolshare/bin/ipt2socks -V|awk '{print $2}')" "https://github.com/zfl9/ipt2socks"

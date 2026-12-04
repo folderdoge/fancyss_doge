@@ -272,54 +272,13 @@ acl_is_cidr_rule() {
 	esac
 }
 
-is_valid_acl_mac() {
-	echo "$1" | grep -Eiq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
-}
-
-normalize_acl_mac() {
-	local acl_mac=$(echo "$1" | tr 'A-F' 'a-f')
-	if is_valid_acl_mac "${acl_mac}"; then
-		echo "${acl_mac}"
-	fi
-}
-
-get_arp_mac_by_ip() {
-	local host_ip="$(get_acl_host_ip "$1")"
-	local acl_mac=""
-	acl_mac=$(arp -n 2>/dev/null | awk -v target="(${host_ip})" '$2 == target {print $4; exit}')
-	if [ -z "${acl_mac}" ]; then
-		acl_mac=$(ip neigh show 2>/dev/null | awk -v target="${host_ip}" '$1 == target {for (i = 1; i <= NF; i++) if ($i == "lladdr") {print $(i + 1); exit}}')
-	fi
-	normalize_acl_mac "${acl_mac}"
-}
-
-resolve_acl_mac() {
-	local acl="$1"
-	local acl_ip=""
-	local acl_mac=""
-	eval acl_ip=\$ss_acl_ip_${acl}
-	eval acl_mac=\$ss_acl_mac_${acl}
-
-	acl_mac=$(normalize_acl_mac "${acl_mac}")
-	if acl_is_cidr_rule "${acl_ip}"; then
-		[ -n "${acl_mac}" ] && dbus remove ss_acl_mac_${acl}
-		return 1
-	fi
-
-	if [ -z "${acl_mac}" ]; then
-		acl_mac=$(get_arp_mac_by_ip "${acl_ip}")
-	fi
-
-	if [ -n "${acl_mac}" ]; then
-		dbus set ss_acl_mac_${acl}=${acl_mac}
-		eval ss_acl_mac_${acl}="${acl_mac}"
-		echo "${acl_mac}"
-		return 0
-	fi
-
-	dbus remove ss_acl_mac_${acl}
-	return 1
-}
+# FORK doge.14-beta.29: 访问控制（按设备分配 Mode）改为**只按 IP / 网段匹配**，不再用 MAC。
+# 旧版 resolve_acl_mac 会在每次 source 本脚本时（状态轮询等，非常频繁）查 ARP，把"当前占用该 IP 的
+# 设备"的 MAC 永久写进 ss_acl_mac_<i>，之后改按 MAC 匹配。路由器重启后 DHCP 租约表（/var/lib/misc，
+# tmpfs）清空，没及时连上的设备的 IP 可能先被别的设备拿走 → 别人的 MAC 被锁进这一行 → 原设备回来后
+# 再也匹配不上（表现：重启后没连上的设备分流策略"丢了"）；随机/轮换 MAC 的手机同样会对不上。
+# 现在：规则 = -s <IP或网段>；设备 IP 请在路由器 DHCP「手动指定 IP」里固定。
+# 残留的 ss_acl_mac_<i> 在 get_acl_rule_indexes 里顺手清掉（只在值存在时 dbus remove 一次）。
 
 is_valid_acl_source() {
 	local acl_ip="$1"
@@ -411,10 +370,16 @@ get_acl_rule_indexes() {
 	local all_acl_nu=$(dbus list ss_acl_mode_ | cut -d "=" -f 1 | cut -d "_" -f 4 | sort -n)
 	local valid_acl_nu=""
 	local acl=""
+	local _acl_old_mac=""
 	for acl in ${all_acl_nu}
 	do
 		if is_acl_rule_complete "${acl}";then
-			resolve_acl_mac "${acl}" >/dev/null 2>&1
+			# doge.14-beta.29: 不再按 MAC 匹配，清理旧版自动学习写入的 MAC（仅存在时执行一次）
+			eval _acl_old_mac=\$ss_acl_mac_${acl}
+			if [ -n "${_acl_old_mac}" ]; then
+				dbus remove ss_acl_mac_${acl}
+				unset ss_acl_mac_${acl}
+			fi
 			valid_acl_nu="${valid_acl_nu} ${acl}"
 		else
 			cleanup_acl_rule "${acl}"
@@ -923,7 +888,7 @@ get_avail_ports(){
 
 kill_used_port(){
 	# ports will be used in fancyss
-	local ports="3333 3334 23456 7913 1051 1052 2051 2052 2055 2056 1091 1092 1093"
+	local ports="3333 3334 23456 23458 7913 1051 1052 2051 2052 2055 2056 1091 1092 1093"
 	local relay_port
 	local relay_port_base="${SMARTDNS_RELAY_PORT_BASE}"
 	local relay_port_max="${SMARTDNS_RELAY_PORT_MAX}"

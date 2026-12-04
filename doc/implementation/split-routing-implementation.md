@@ -942,7 +942,7 @@ migrate_split_routing_v3() {
 
 **状态**：⏳ doge.14-beta.25 构建交付用户实测 → 用户反馈 WG 上传慢 → beta.26 修 flow cache（测试环境 iperf3 实测见上）。
 
-#### D46: WG 线路「经由节点」——WG 包进 VMess/VLESS/Trojan 节点的 TCP 连接，绕开线路对 UDP 的限速（doge.14-beta.27）
+#### D46: WG 线路「经由节点」——WG 包进 VMess/VLESS/Trojan 节点的 TCP 连接，绕开线路对 UDP 的限速（doge.14-beta.27，beta.28 已移除，由 D47 udp2raw 取代）
 
 **背景**：用户（付费定制）装 beta.26 后 WG 上传仍「冲高后掉下来」。用户在自己那边换官方客户端测，结论是不管怎样上传都只有 30 Mbps，下载测速结束后上传要等几分钟才恢复，确认是线路对 UDP 的 QoS。同一条线路走 vless（TCP）正常，落地是用户自有设备，可以配合改。方案：外层改走节点的 TCP 连接，内层仍是端到端的 WG，tcping 照样是真实「用户→WG→目标」延迟。
 
@@ -970,7 +970,80 @@ migrate_split_routing_v3() {
 - 故障场景：经由节点不存在（#999），或 Vision 节点配合落地端口 443，均为 ❌ + `out_reject`、ping 全丢。杀掉 xray 后 ping 全丢，打了标记的包只进 fsswg1，不漏宽带，启动日志报「xray 没有监听经由入站」。经由主节点（`fss_node_current`=560、无前置）走 `out_main`、自定义落地地址 `192.168.51.4:51820`、关掉经由改回直连，三种情况均正常。
 - UDP 灌 300 Mbps 时隧道丢包 97%，结束后立即恢复，不会挂死。
 
-**状态**：⏳ doge.14-beta.27 构建，交付用户（付费定制）实测。
+**状态**：❌ doge.14-beta.27 交付用户实测后，beta.28 整块移除（用户反馈见 D47；移除前的代码在本地提交 `cd91892`）。以上内容仅作历史记录。
+
+#### D47: WG 线路「udp2raw 伪装」取代「经由节点」+ 防火墙重载后 WG 断线修复（doge.14-beta.28）
+
+**背景**：用户（付费定制）实测 D46 后反馈：WG 的 UDP 包装进 VLESS/TCP 后，中间会丢包（路由器 xray 单线程转发 UDP 时接收队列溢出），外层 TCP 一丢包整条连接停顿，内层 TCP 只能反复重传（TCP 套 TCP）；建议内置 udp2raw，服务端他们自己部署。udp2raw 的 faketcp 把 UDP 伪装成 TCP 报文（有握手和序号），但没有重传 / 拥塞控制，丢包照常交给 WG 和内层 TCP，不会 TCP 套 TCP；也不经过 xray，与主节点类型无关。经由节点只有这位用户在用、没正式发版，整块删除（ssconfig.sh 2b 段 / wgvia 入站与路由 / 4d 的 wgvia 例外、ss_wg_line.sh 经由 helper、订阅脚本删光节点时写 `_via=0`、页面经由下拉与删节点提醒）。同批反馈里「flow 为空输出 `"flow": ""` 会让 xray 拒绝配置」不成立：生成器 flow 为空时输出 null 或不输出，插件自带 Xray 26.3.27 对 `"flow": ""` 也是 `Configuration OK`（实测），未改。
+
+**数据**：`ss_wg_line_<id>_u2r`（"1" = 启用）、`_u2r_server`（服务端「主机:端口」，只接受 IPv4 / 主机名）、`_u2r_key`（base64 密码）、`_u2r_mode` / `_u2r_cipher` / `_u2r_auth`（空 = udp2raw 自己的默认 faketcp / aes128cbc / md5，服务端只配了 `-k` 也能对上）、`_u2r_extra`（额外 udp2raw 选项，字符集 `A-Za-z0-9 ._:/,-`，不许出现插件自己设置的 `-c -s -l -r -k -a -g --keep-rule --clear --conf-file --raw-mode --cipher-mode --auth-mode --log-level --fifo` 等）。关闭时参数照存（下次打开不用重填）。[ss_wg_line_save.sh](../../fancyss/scripts/ss_wg_line_save.sh) 临时 key `ss_wg_line_save_u2r` + `ss_wg_line_save_u2r_{server,key,mode,cipher,auth,extra}`：启用时服务端地址、密码必填；密码不许含换行（udp2raw 配置文件按行读）；create/update 顺带删遗留的 `_via` / `_via_target`；delete 按前缀清 `ss_wg_line_<id>_*`（硬规则 #15）。install.sh 一次性删全部遗留 `_via` / `_via_target`。
+
+**数据路径**：`fsswg<id>` → `127.0.0.1:(14000+id)` 本机 udp2raw 客户端 → 伪 TCP → udp2raw 服务端 → WG 服务端。[ss_wg_line.sh](../../fancyss/scripts/ss_wg_line.sh) `__fss_wg_start_line`：只允许一个带 Endpoint 的 [Peer]，Endpoint 换成本机端口、原地址不再解析；服务端主机名直连国内 DNS 解析成 IPv4；没配 `PersistentKeepalive` 补 25；WG MTU 为空或 > 1320 时降到 1320（udp2raw 对超过 1375 字节的 UDP 包逐包告警，WG 包 = MTU + 32，再留 PPPoE 1492 的余量；配置里写更小的值照用）。
+
+**进程**：配置写 `/tmp/fss_wg/u2r_<id>.conf`（600 权限，`--conf-file` 读取：密码不出现在进程列表、不经 shell 转义）；守护脚本 `u2r_<id>.sh` 每 2 秒查一次，udp2raw 退出 2 秒后重启，日志超过 512KB 截到最后 128KB；启动后最多等 4 秒看日志里的 `to client_ready`，连上打 ✅，否则 ⚠️ 提示核对服务端地址 / 密码 / 伪装模式 / 加密 / 校验。`fss_wg_stop_all` 先删运行标记停守护循环，再 TERM，2 秒不退强杀。
+
+**iptables（两个实测坑）**：
+1. **不用 udp2raw 自带的 `-a` / `--keep-rule`**：它的补规则线程在进程退出时会卡住，规则删不掉，每重启一次累积一组（实测 6 → 12 条）；`udp2raw --clear` 单独运行会因缺 `-c/-l/-r` 直接报错退出，兜底也无效。改由插件维护 filter 链 `FSS_WG_U2R`（INPUT 跳转），按 `u2r_<id>.match` 整体重建：faketcp / easy-faketcp `-s <IP> -p tcp --sport <端口> -j DROP`，udp / icmp 同上游口径。作用：内核看不到伪 TCP 的连接，会回 RST 把链路打断；udp2raw 用 AF_PACKET 在 iptables 之前收包，丢掉不影响它。启动时立即建（`fss_wg_start_all` 在 `load_iptables` 之前），`fss_wg_load_iptables` 随防火墙重载重建，stop / flush 时删。
+2. **固件重载防火墙会把 `fsswg*` 的 rp_filter 改回 1**（D45 起就有的问题，与 udp2raw 无关）：宽带重拨、改固件设置等触发 `restart_firewall` 后，WG 回包的源地址是公网目标，被严格反向路径过滤丢掉，所有 WG 线路断到下次重启插件（实测：重载后 200 秒不恢复，手动写回 0 立即恢复）。`fss_wg_load_iptables` 开头把所有 `fsswg*` 的 rp_filter 写回 0。
+
+**udp2raw 程序**（[binaries/udp2raw/](../../binaries/udp2raw/)）：上游 tag `20230206.0`，上游 release 没有 aarch64 预编译，两个平台都用 zig 0.13 从源码交叉编译成 musl 静态程序（hnd = armv7 `-mcpu=cortex_a7`，hnd_v8 = aarch64），只进 full 包。修了两处上游 bug：libc++ 下 `bind` 被解析成 `std::bind` → 改 `::bind`；客户端模式的 3 个 `ev_signal` 声明在 `if` 块里，块结束后 libev 拿着悬空指针，clang 编译后收到 SIGTERM 不退出 → 改 `static`。
+
+**页面**：WG 弹窗「经由节点 / 落地上的 WG 地址」换成「udp2raw 伪装」勾选 + 服务端地址 / 密码 / 伪装模式 / 加密方式 / 校验方式 / 额外参数（下拉的存量值不在列表里时插占位项，保存时由后端拒收，硬规则 #9）；说明里写明参数要与服务端完全一致、中转必须是内核端口转发（iptables / nftables DNAT；realm、gost 这类用户态 TCP 转发会把伪装报文当真 TCP 终结，连不通）。卡片 chip 显示「udp2raw 服务端」；帮助 223 段落改写；进程状态页显示 udp2raw 进程与版本。
+
+**验证（测试环境）**：51.2 的 netns `wgsrv` 里跑**官方** `udp2raw_amd64` 服务端（faketcp / xor / simple；51.2 没有 iptables，用 nft 丢弃进来的 TCP 4096 代替 `-a`），给路由器新加一个 WG peer；51.1 整包安装 beta.28，用保存脚本建线路，Mode 规则 `198.19.0.0/24 → wg:1`。
+- 保存校验：缺密码、额外参数含 `-k`、加密方式 `rc4` 均拒收，临时 key 无残留。
+- 路由器 ↔ 服务端之间只有 TCP 4096 报文，UDP 51820 为 0；WG MTU 1420 自动降到 1320。
+- iperf3（51.2 → 隧道内 198.19.0.1）：xray 路径（ip_layer=0）上传 67 / 下载 60 Mbps；IP 层路径上传 69.7 / 下载 71 Mbps，重传 1~2 次。服务端对 UDP 限速 30 Mbps 时上传 73.5 Mbps，不受影响（D46 经由节点同条件 59、直连 WG 27）。
+- 连续重启拦截规则恒为 1 条；防火墙重载后不断线；kill -9 后 4 秒恢复；TERM 0.5 秒内退出；关插件后规则、进程、运行目录都清掉；日志轮转生效。
+- aarch64 版没有真机，在 WSL qemu-user 下与本地服务端握手成功、TERM 正常退出。
+
+**服务端 WG 的 MTU 也要降到 1320**（写进给用户的说明）：路由器只能管自己发出去的包（`fsswg<id>` MTU 1320），服务端往回发的包大小由服务端 WG 的 MTU 决定。服务端用 wg-quick 默认 1420 时，回程 WG 包最大 1452 字节，udp2raw 再加伪 TCP 头等开销后超过 1500，发不出去被丢（udp2raw 原始套接字自己填 IP 头，内核不替它分片）。TCP 不受影响，因为路由器的 `FSS_WG_MSS` 已把隧道里 TCP 的 SYN / SYN-ACK 都按 1320 钳过 MSS；受影响的是服务端发来的大 UDP / ICMP 包（QUIC、视频通话、游戏等）。实测（51.2 → 隧道 → 203.0.113.1，`ping -M dont` 不同大小）：服务端 MTU 1420 时回包 ≤ 1368 字节正常、≥ 1388 字节全丢，udp2raw 服务端每包告警 `huge packet,data len=1452`；改成 1320 后各大小都通（服务端内核先把大包分片再进 WG），无告警。用户侧是 PPPoE（1492）时门槛还要再低 8 字节。
+
+**连带修复：放行段笔误**（上游带来的）：`creat_ipset_split` 的 `ignlist_minimal`（分流链头直接 RETURN 的保留段）和 `add_white_black` 的 `ip_lan_reserve` 都把 `198.18.0.0/15` 写成了 `192.18.0.0/15`。后果：公网 192.18.0.0~192.19.255.255 永远不进代理；真正的保留段 198.18.0.0/15（测试网段，也是 Clash / sing-box 的 FakeIP 段）反而会被送进代理。两处都改成 `198.18.0.0/15`（`ip_lan_reserve` 只被已无人调用的 `_start_iptables` 使用，一并改保持一致）。实测 `ipset test ignlist_minimal`：198.18.1.1 / 198.19.0.1 放行，192.18.1.1 / 192.19.255.1 不放行。测试环境原来隧道内的测试目标 198.19.0.1 因此会被直接放走，已改用 `203.0.113.1:5203`（规则 100 内容改为 `203.0.113.0/24`）。
+
+**状态**：⏳ doge.14-beta.28 构建，交付用户（付费定制）实测。CLAUDE.md #39⑧⑨。
+
+#### D48: 访问控制（按设备分配 Mode）改为只按 IP 匹配——修「路由器重启后没连上的设备分流策略丢失」（doge.14-beta.29）
+
+**用户反馈**：① 设备分流是按 MAC 设置的，希望改成按 IP 固定；② 路由器重启后，当时没连上的设备分流策略好像会丢。
+
+**根因（51.1 实测）**：旧版 `ss_base.sh::get_acl_rule_indexes` 对每条访问控制行调 `resolve_acl_mac`：该行没存 MAC 时查 ARP（`arp -n` / `ip neigh`），把**此刻占用这个 IP 的设备**的 MAC 永久写进 `ss_acl_mac_<i>`，`get_acl_source_rule4` 之后就改成 `-m mac --mac-source` 匹配。`ss_base.sh` 被状态轮询、进程状态、配置下载等脚本频繁 source，所以这一步几乎随时在跑。路由器重启后 dnsmasq 租约表（`/var/lib/misc/dnsmasq.leases`，tmpfs）清空，当时没连上的设备的 IP 可能先被别的设备拿到 → 别人的 MAC 被锁进这一行 → 原设备回来（哪怕拿回同一个 IP）也不再匹配，一直落到默认 Mode，不会自愈。手机的随机 / 轮换 MAC 也会让已存的 MAC 对不上。实测：给 51.1 加一行 `192.168.51.100`（不填 MAC），只 source 一次旧 `ss_base.sh`，`ss_acl_mac_3` 就被写成当时占用该 IP 的 `04:42:1a:ea:b0:87`。
+
+**改动**：
+- [ss_base.sh](../../fancyss/scripts/ss_base.sh)：删 `is_valid_acl_mac` / `normalize_acl_mac` / `get_arp_mac_by_ip` / `resolve_acl_mac`；`get_acl_rule_indexes` 不再查 ARP，遇到残留的 `ss_acl_mac_<i>` 顺手 `dbus remove`（只在值存在时执行，之后零开销，不需要 install.sh 迁移）。
+- [ssconfig.sh](../../fancyss/ss/ssconfig.sh)：`get_acl_source_rule4` 一律 `-s <IP或网段>`（TPROXY / 直连 RETURN / QUIC DROP / IP 层分流 / DNS 重定向 DNAT 都复用它，同步生效）；`get_acl_source_rule6` 改为 `return 1`（只被已退役的 `_start_iptables` / `_start_ipv6_iptables` 调用，分流路径本来就没有逐设备 IPv6 规则）。启动日志逐行打印「设备 IP（别名）→ Mode」，新增 `__acl_ip_fixed_warn`：单个 IP 落在 DHCP 自动分配范围（`dhcp_start`~`dhcp_end`）内、又没在「手动指定 IP」（`dhcp_static_x=1` 且 `dhcp_staticlist` / `/jffs/nvram/dhcp_staticlist` 里有）时提示绑定；只写日志，不影响规则。
+- 页面：新增设备不再记录 MAC；地址悬停提示改为「按 IP 地址匹配」；访问控制说明加第 5 条（在 DHCP「手动指定 IP」绑定固定 IP；手机私有 MAC 设为固定或在手机上设静态 IP）。
+
+**取舍**：按 IP 的前提是设备 IP 固定（DHCP 绑定或设备静态 IP）；没绑定的设备重启后换了 IP 同样对不上，但不会再把规则错锁到别的设备上，且日志会点名提醒。逐设备 IPv6 规则（原来唯一依赖 MAC 的场景）在分流路径下本来就不存在，无损失。
+
+**验证（51.1）**：
+- 函数级：已存 MAC 的行生成 `-s 192.168.51.151`；source 新 `ss_base.sh` 后 `ss_acl_mac_2` 被清；DHCP 提醒：池内未绑定 `.150` 提示、池外 `.50` / 网段 / 非本网段不提示、模拟 `dhcp_static_x=1` + 绑定列表时已绑定的不提示。
+- 整包（beta.29 `fancyss_hnd_full.tar.gz` 安装）：加一行 `192.168.51.2 → Mode 0（直连）`，并故意塞一个假 MAC `aa:bb:cc:dd:ee:ff`（模拟旧版锁错 MAC；旧代码会生成永远不命中的 `-m mac --mac-source` 规则）。restart 后假 MAC 被清、规则为 `-A SHADOWSOCKS -s 192.168.51.2/32 -j RETURN`、计数器增长；日志 `设备 192.168.51.2（e2e_ubuntu）→ Mode 0（直连）`、`已激活 ACL 行: 1/1`（.2 在 DHCP 池 101~254 外，不提醒）；51.2 出口 IP 从代理节点变为直连，删行重启后恢复代理。直连设备不做 DNS 重定向 DNAT 是原有设计（`user_mode=0` 跳过）。
+
+**状态**：⏳ 随 doge.14-beta.29 构建（已装 51.1 实测通过），未提交、未发版。CLAUDE.md #40。
+
+#### D49: DNS 设定新增「DNS 代理节点」——经代理的 DNS 可以不走主节点（doge.14-beta.29）
+
+**背景**：chinadns 两个实例（分流 65353 / 全局 65354）经代理的上游 DNS 一直连 xray 的 socks 23456，而 23456 没有路由规则 → 落到 `outbounds[0]` = 主节点。用户想让 DNS 单独选节点；「主节点」本身的去留以后再定（它还负责路由器自身联网：订阅 / 插件更新 / 出口检测走 23456，以及 Mode 的「跟随主节点」、节点被删后的兜底、AnyTLS 只能当主节点用），这次不动。
+
+**数据**：dbus `ss_dns_proxy_node`，编码同 Mode 动作：`proxy_node:<id>` / `proxy_chain:<前置>:<落地>` / `wg:<WG线路id>`；空 = 跟随主节点（默认，存量用户零变化）。后端 `fss_dns_proxy_action` 只认这三种形态，其它值（直连 / 屏蔽 / `proxy_main` / 乱码）一律当空——经代理的 DNS 绝不能变直连。
+
+**实现**（[ssconfig.sh](../../fancyss/ss/ssconfig.sh)）：
+- 新增 xray socks 入站 `dns_proxy_in`（`127.0.0.1:23458`，常量 `FSS_DNS_PROXY_SOCKS_PORT`；23457 已被 AnyTLS 的 anytls-zig 占用）。`start_xray_split_core` 在调 `generate_xray_json_split` **之前**由 `fss_dns_proxy_inject_inbound` 加进**基线** xray.json——分流生成失败回退基线时入口仍在（无规则 → 主节点），chinadns 不会因连不上 23458 而全挂。没设 DNS 代理节点时什么都不加。
+- `generate_xray_json_split`：DNS 代理节点的出站走 Mode 动作同一套注册 / 去重 / 构建（`__split_register_outbound_tag`），构建失败照旧进 `fallback_tags` 改写成 `out_main`；`wg:<已删线路>` 时 `ss_split_action_to_tag` 给 `out_reject`，DNS 这里改成 `out_main`（DNS 不能黑洞）。路由规则 `inboundTag:["dns_proxy_in"] → <tag>` 排在所有 Mode 规则之前；基线里没有这个入站就不发。
+- chinadns 两份 conf 的 `proxy-server` 端口由 `__dns_proxy_socks_port` 决定：设了 → 23458，没设 → 23456（与旧版一致）。`bootstrap_dns_first` 时 chinadns 先于 xray 起，与旧版 23456 同样先连不上、xray 起来后自动可用。
+- 端口冲突检查（`prepare_system` / `ss_base.sh::kill_used_port`）与启动诊断加 23458；「运行参数」一行加 `dns_proxy=`。
+
+**页面**（DNS 设定第一张卡片第一行）：复用 Mode 动作选择器 `split_v2_build_action_html`，去掉直连 / 屏蔽，`proxy_main` 显示为「跟随主节点（默认）」并存空值；值放隐藏 input，主 `save()` 经 `params_input` 写 dbus（保存前 `sync_dns_proxy_node_value` 回填，链式没选前置 = 直接用落地节点）。每次按 `db_ss` 重画，不读隐藏 input 旧值。删节点：`collect_node_reference_delete_impact` 识别 DNS 代理节点引用（落地被删 → 空；前置被删 → `proxy_node:<落地>`），并入同一次提交并提示；`db_ss` 在 `compfilter` **之后**才改（`get_compare_store()` 以 `db_ss` 为比对基准，先改会把这项滤掉），改完重画选择器，避免主 `save()` 把旧 id 写回。引用的节点 / WG 线路已不存在时，选择器插 `data-stale` 占位保留 id（硬规则 #9），后端兜底走主节点。
+
+**验证（51.1 整包装 beta.29）**：
+- 不设：两份 conf 仍 `23456`，xray 入站 / 出站与旧版一致，不监听 23458。
+- 设成节点 1（主节点仍是 2）：conf 改 `23458`，规则 `dns_proxy_in → out_node_1`，xray 对外连接只有节点 1 的服务器；节点 1 不通公网 → 国外解析失败、国内（china-dns 直连）不受影响。
+- 反过来：主节点改成坏的节点 1、DNS 代理节点设成节点 2 → 国外域名全部正常解析；经 23456（主节点）访问 google 失败，经 23458 访问 google 返回 200。
+- 不存在的节点 `proxy_node:99` → 构建失败回退 `out_main`、解析正常；不存在的 WG 线路 `wg:7` → 规则 `out_main`、解析正常。清空后恢复 23456。
+- 页面：打包后脚本块 0 语法错误；node 下跑取值规整与删节点改写逻辑全部符合预期。**浏览器里的实际界面未验**（测试路由器网页需要登录）。
+
+**状态**：⏳ 随 doge.14-beta.29 构建。CLAUDE.md #41。
 
 ### 6.4 实施期约定的回溯修订
 

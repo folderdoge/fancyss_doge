@@ -16,8 +16,11 @@
 # dbus 契约（详见 doc/implementation/split-routing-implementation.md §6.3 D45）：
 #   ss_wg_line_<id>_name          WG 线路显示名（id 1~255）
 #   ss_wg_line_<id>_conf          base64(wg-quick 格式配置全文)
-#   ss_wg_line_<id>_via           经由节点 id（空 = 直接连 Endpoint）
-#   ss_wg_line_<id>_via_target    经由时落地 xray 要连的 WG 服务端「主机:端口」（空 = 127.0.0.1:<Endpoint 端口>）
+#   ss_wg_line_<id>_u2r           "1" = 经 udp2raw 伪装成 TCP 发出（线路对 UDP 限速时用，详见下面 udp2raw 一节）
+#   ss_wg_line_<id>_u2r_server    udp2raw 服务端「主机:端口」
+#   ss_wg_line_<id>_u2r_key       base64(udp2raw 密码)
+#   ss_wg_line_<id>_u2r_mode / _cipher / _auth   伪装模式 / 加密 / 校验（空 = udp2raw 默认 faketcp / aes128cbc / md5）
+#   ss_wg_line_<id>_u2r_extra     额外 udp2raw 选项（空格分隔，可空）
 #   ss_split_mode_<m>_ip_layer    "1" = 该 Mode 走 IP 层分流
 #   Mode 动作编码新增 wg:<id>
 
@@ -28,8 +31,12 @@ FSS_WG_IF_PREFIX="fsswg"
 FSS_WG_MARK_MASK="0x3fc00000"
 FSS_WG_TABLE_BASE=320
 FSS_WG_PREF_BASE=8100
-# 经由节点：WG 的 UDP 包发往本机 xray 的 127.0.0.1:(14000+id)，再经节点送到落地
-FSS_WG_VIA_PORT_BASE=14000
+# udp2raw：WG 的 UDP 包发往本机 udp2raw 客户端 127.0.0.1:(14000+id)，伪装成 TCP 报文发给服务端
+FSS_WG_U2R_PORT_BASE=14000
+FSS_WG_U2R_BIN="/koolshare/bin/udp2raw"
+# 伪装后每个包多出几十字节（伪 TCP 头 + udp2raw 头 + 加密填充 + 校验），udp2raw 对超过 1375 字节的
+# UDP 包逐包告警；WG 包 = MTU + 32，MTU 1320 留出 PPPoE（1492）的余量
+FSS_WG_U2R_MTU=1320
 FSS_IPL_DNSMASQ_CONF="/tmp/fss_iplayer_dnsmasq.conf"
 FSS_IPL_DNSMASQ_LINK="/jffs/configs/dnsmasq.d/fss_iplayer.conf"
 FSS_IPL_RULES_DIR="/koolshare/ss/rules_user"
@@ -115,49 +122,195 @@ __fss_wg_parse_conf() {
 }
 
 # ---------------------------------------------------------------------------
-# 经由节点：线路对 UDP 限速 / QoS 时，把 WG 包装进节点的 TCP 连接。
-#   路由器 WG ──UDP──> 127.0.0.1:(14000+id) 本机 xray ──节点(TCP)──> 落地 xray ──UDP──> via_target 上的 WG 服务端
-# 内层 WG 仍是端到端的，tcping 照样是真实「用户→WG→目标」延迟。xray 侧的入站 / 路由由
-# ssconfig.sh::generate_xray_json_split 生成（入站 tag wgvia_<id>）。
+# udp2raw 伪装：线路对 UDP 限速 / QoS 时，把 WG 的 UDP 包伪装成 TCP 报文发出。
+#   路由器 WG ──UDP──> 127.0.0.1:(14000+id) 本机 udp2raw 客户端 ──伪 TCP──> udp2raw 服务端 ──UDP──> WG 服务端
+# 伪 TCP 只是报文长得像 TCP（有握手和序号），没有重传 / 拥塞控制，丢包照常交给里面的 WG 和内层 TCP
+# 处理，不会出现「TCP 里套 TCP」的反复重传；也不经过 xray，与当前主节点是什么协议无关。
+# 服务端由用户自己部署，伪装模式 / 加密 / 校验 / 密码必须与服务端一致。
 # ---------------------------------------------------------------------------
 
-# 经由节点 id（空 = 不经由）
-fss_wg_via_node() {
-	local v=$(dbus get ss_wg_line_$1_via 2>/dev/null)
-	case "${v}" in ''|*[!0-9]*) return 1 ;; esac
-	echo "${v}"
+fss_wg_u2r_enabled() {
+	[ "$(dbus get ss_wg_line_$1_u2r 2>/dev/null)" = "1" ]
 }
 
-fss_wg_via_port() {
-	echo $((FSS_WG_VIA_PORT_BASE + $1))
+fss_wg_u2r_port() {
+	echo $((FSS_WG_U2R_PORT_BASE + $1))
 }
 
-# 配置里第一个 Endpoint 的值（原样，不解析）
-__fss_wg_conf_endpoint() {
-	local b64=$(dbus get ss_wg_line_$1_conf 2>/dev/null)
-	printf '%s' "${b64}" | grep -qE '^[A-Za-z0-9+/]*=*$' || return 1
-	fss_b64_decode "${b64}" | awk '
-		{ sub(/\r$/, ""); sub(/[ \t]*#.*$/, "") }
-		tolower($0) ~ /^[ \t]*endpoint[ \t]*=/ { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t]+$/, ""); print; exit }'
-}
-
-# 落地 xray 要连的 WG 服务端「主机:端口」（只接受 IPv4 / 主机名）。未填时用 127.0.0.1 + 原 Endpoint 端口：
-# 原 Endpoint 往往是中转地址，包进节点后应由落地直接交给本机的 WG 服务端，不再绕回中转。
-fss_wg_via_target() {
-	local t=$(dbus get ss_wg_line_$1_via_target 2>/dev/null)
-	if [ -z "${t}" ]; then
-		local ep=$(__fss_wg_conf_endpoint "$1")
-		[ -n "${ep}" ] || return 1
-		t="127.0.0.1:${ep##*:}"
-	fi
+# 服务端「主机:端口」（只接受 IPv4 / 主机名）
+fss_wg_u2r_server() {
+	local t=$(dbus get ss_wg_line_$1_u2r_server 2>/dev/null)
 	local h="${t%:*}" p="${t##*:}"
-	[ "${h}" != "${t}" ] || return 1
+	[ -n "${t}" ] && [ "${h}" != "${t}" ] || return 1
 	# 整串匹配（grep 按行匹配，夹带换行的值会混过去）
 	case "${h}" in ''|*[!A-Za-z0-9.-]*) return 1 ;; esac
-	# 不接受前导 0（「0443」会绕过下游按字符串比较的 443 检查）
 	case "${p}" in ''|0*|*[!0-9]*) return 1 ;; esac
 	[ "${p}" -ge 1 ] && [ "${p}" -le 65535 ] || return 1
 	echo "${h}:${p}"
+}
+
+# 伪装模式 / 加密 / 校验。空值用 udp2raw 自己的默认值（服务端只配了 -k 时也能对上）；
+# 不认识的值保存时已拒收，这里只会遇到被手改坏的数据，返回失败
+__fss_wg_u2r_opt() {
+	local v=$(dbus get ss_wg_line_$1_u2r_$2 2>/dev/null)
+	case "$2:${v}" in
+	mode:) echo "faketcp" ;;
+	cipher:) echo "aes128cbc" ;;
+	auth:) echo "md5" ;;
+	mode:faketcp|mode:easy-faketcp|mode:udp|mode:icmp) echo "${v}" ;;
+	cipher:aes128cbc|cipher:aes128cfb|cipher:xor|cipher:none) echo "${v}" ;;
+	auth:md5|auth:hmac_sha1|auth:crc32|auth:simple|auth:none) echo "${v}" ;;
+	*) return 1 ;;
+	esac
+}
+
+# 额外参数（空格分隔，如「--fix-gro --seq-mode 4」）→ 配置文件行：每个以 - 开头的词起一行，其后的词是它的值。
+# 本插件自己设置的选项不许覆盖。与 ss_wg_line_save.sh / 前端校验口径一致
+__fss_wg_u2r_extra_lines() {
+	local e=$(dbus get ss_wg_line_$1_u2r_extra 2>/dev/null)
+	[ -n "${e}" ] || return 0
+	[ -z "$(printf '%s' "${e}" | tr -d 'A-Za-z0-9 ._:/,-')" ] || return 1
+	printf '%s\n' "${e}" | awk '
+		{
+			for (i = 1; i <= NF; i++) {
+				if ($i ~ /^-/) {
+					if ($i ~ /^(-c|-s|-l|-r|-k|--key|-a|--auto-rule|-g|--gen-rule|--gen-add|--keep-rule|--clear|--conf-file|--raw-mode|--cipher-mode|--auth-mode|--log-level|--fifo|-h|--help)$/) { bad = 1; exit }
+					if (cur != "") print cur
+					cur = $i
+				} else {
+					if (cur == "") { bad = 1; exit }
+					cur = cur " " $i
+				}
+			}
+		}
+		END { if (bad) exit 1; if (cur != "") print cur }'
+}
+
+# 写客户端配置文件（密码不出现在进程列表里，也不经过 shell 转义）。
+# 返回 1 = 密码为空 / 损坏，2 = 额外参数不合法，3 = 模式 / 加密 / 校验值不认识
+__fss_wg_u2r_prepare() {
+	local id="$1" remote="$2" conf="${FSS_WG_RUN_DIR}/u2r_$1.conf"
+	local kb=$(dbus get ss_wg_line_${id}_u2r_key 2>/dev/null) key="" extra="" mode="" cipher="" auth=""
+	# busybox base64 -d 遇到非字母表字符会死循环，解码前先查
+	printf '%s' "${kb}" | grep -qE '^[A-Za-z0-9+/]+=*$' || return 1
+	key=$(fss_b64_decode "${kb}")
+	[ -n "${key}" ] || return 1
+	[ "$(printf '%s' "${key}" | tr -cd '\r\n' | wc -c)" -eq 0 ] || return 1
+	extra=$(__fss_wg_u2r_extra_lines "${id}") || return 2
+	mode=$(__fss_wg_u2r_opt "${id}" mode) || return 3
+	cipher=$(__fss_wg_u2r_opt "${id}" cipher) || return 3
+	auth=$(__fss_wg_u2r_opt "${id}" auth) || return 3
+	rm -f "${conf}"
+	(
+		umask 077
+		{
+			echo "-c"
+			echo "-l 127.0.0.1:$(fss_wg_u2r_port "${id}")"
+			echo "-r ${remote}"
+			printf '%s %s\n' "-k" "${key}"
+			echo "--raw-mode ${mode}"
+			echo "--cipher-mode ${cipher}"
+			echo "--auth-mode ${auth}"
+			# 不用 udp2raw 自带的 -a / --keep-rule 管 iptables：它的补规则线程在退出时会卡住，规则删不掉、
+			# 越积越多（实测）。拦截规则由 __fss_wg_u2r_iptables 维护
+			# 开机时网络还没起来也不退出，等网络就绪
+			echo "--retry-on-error"
+			echo "--log-level 4"
+			echo "--disable-color"
+			[ -n "${extra}" ] && printf '%s\n' "${extra}"
+		} > "${conf}"
+	)
+	[ -s "${conf}" ]
+}
+
+# udp2raw 收到的服务端伪 TCP 报文（udp / icmp 模式同理）在内核看来没有对应的连接，内核会回 RST /
+# 端口不可达把连接打断。udp2raw 用原始套接字收包、在 iptables 之前就拿到了，所以在 INPUT 丢掉这些包
+# 不影响它。每条线路的匹配条件在 u2r_<id>.match，这里整体重建（幂等）；防火墙重载时 fss_wg_load_iptables 也调
+__fss_wg_u2r_iptables() {
+	iptables -N FSS_WG_U2R >/dev/null 2>&1
+	iptables -F FSS_WG_U2R
+	local f="" m=""
+	for f in "${FSS_WG_RUN_DIR}"/u2r_*.match; do
+		[ -f "${f}" ] || continue
+		m=$(cat "${f}")
+		# m 只含校验过的 IP / 端口，按词展开
+		iptables -A FSS_WG_U2R ${m} -j DROP
+	done
+	iptables -C INPUT -j FSS_WG_U2R >/dev/null 2>&1 || iptables -I INPUT -j FSS_WG_U2R
+}
+
+__fss_wg_u2r_iptables_flush() {
+	while iptables -D INPUT -j FSS_WG_U2R >/dev/null 2>&1; do :; done
+	iptables -F FSS_WG_U2R >/dev/null 2>&1
+	iptables -X FSS_WG_U2R >/dev/null 2>&1
+}
+
+# 启动 udp2raw（外套守护循环：每 2 秒查一次，进程退出 2 秒后重启；日志超过 512KB 时只留最后 128KB）
+# 用法：__fss_wg_u2r_start <id> <服务端IP:端口> <伪装模式>
+__fss_wg_u2r_start() {
+	local id="$1" d="${FSS_WG_RUN_DIR}" ip="${2%:*}" port="${2##*:}"
+	local sh="${d}/u2r_${id}.sh"
+	case "$3" in
+	udp) echo "-s ${ip} -p udp --sport ${port}" ;;
+	icmp) echo "-s ${ip} -p icmp --icmp-type 0" ;;
+	*) echo "-s ${ip} -p tcp --sport ${port}" ;;
+	esac > "${d}/u2r_${id}.match"
+	__fss_wg_u2r_iptables
+	touch "${d}/u2r_${id}.run"
+	: > "${d}/u2r_${id}.log"
+	cat > "${sh}" <<-EOF
+		#!/bin/sh
+		R="${d}/u2r_${id}.run"; C="${d}/u2r_${id}.conf"; L="${d}/u2r_${id}.log"
+		while [ -f "\$R" ]; do
+			${FSS_WG_U2R_BIN} --conf-file "\$C" >>"\$L" 2>&1 &
+			c=\$!; n=0
+			while kill -0 \$c 2>/dev/null; do
+				sleep 2
+				if [ ! -f "\$R" ]; then kill \$c 2>/dev/null; exit 0; fi
+				n=\$((n + 1))
+				if [ \$((n % 15)) -eq 0 ] && [ "\$(wc -c < "\$L" 2>/dev/null)" -gt 524288 ] 2>/dev/null; then
+					tail -c 131072 "\$L" > "\$L.t" && cat "\$L.t" > "\$L"
+					rm -f "\$L.t"
+				fi
+			done
+			[ -f "\$R" ] || exit 0
+			echo "\$(date '+%Y/%m/%d %H:%M:%S') [fancyss] udp2raw 已退出，2 秒后重启" >> "\$L"
+			sleep 2
+		done
+	EOF
+	chmod 755 "${sh}"
+	run_bg "${sh}"
+}
+
+# 等 udp2raw 与服务端握手完成（日志出现 client_ready），最多约 4 秒
+__fss_wg_u2r_ready() {
+	local log="${FSS_WG_RUN_DIR}/u2r_$1.log" i=0
+	while [ "${i}" -lt 8 ]; do
+		grep -q "to client_ready" "${log}" 2>/dev/null && return 0
+		usleep 500000
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# 停掉本插件起的全部 udp2raw：先停守护循环，再 TERM 进程，2 秒还没退的强杀；最后删掉拦截规则
+__fss_wg_u2r_stop_all() {
+	local pat="${FSS_WG_U2R_BIN} --conf-file ${FSS_WG_RUN_DIR}/u2r_" p="" i=0
+	rm -f "${FSS_WG_RUN_DIR}"/u2r_*.run "${FSS_WG_RUN_DIR}"/u2r_*.match 2>/dev/null
+	__fss_wg_u2r_iptables_flush
+	for p in $(ps w | grep -E "${FSS_WG_RUN_DIR}/u2r_[0-9]+\.sh" | grep -v grep | awk '{print $1}'); do
+		kill "${p}" 2>/dev/null
+	done
+	for p in $(ps w | grep -F "${pat}" | grep -v grep | awk '{print $1}'); do
+		kill "${p}" 2>/dev/null
+	done
+	while [ "${i}" -lt 20 ] && ps w | grep -F "${pat}" | grep -vq grep; do
+		usleep 100000
+		i=$((i + 1))
+	done
+	for p in $(ps w | grep -F "${pat}" | grep -v grep | awk '{print $1}'); do
+		kill -9 "${p}" 2>/dev/null
+	done
 }
 
 # Endpoint 主机名 → IPv4。直连国内公共 DNS 解析，不依赖本机 DNS / 代理链路是否就绪；
@@ -213,25 +366,58 @@ __fss_wg_start_line() {
 		return 1
 	fi
 
-	local via=$(fss_wg_via_node "${id}") vtarget="" vinfo=""
-	if [ -n "${via}" ]; then
-		# 经由节点：Endpoint 换成本机 xray 入站，原地址不再解析（下面的循环跳过）
+	local u2r="" u2r_srv="" u2r_remote="" vinfo=""
+	if fss_wg_u2r_enabled "${id}"; then
+		u2r=1
+		# 一个 udp2raw 本地端口只对应一个服务端：Endpoint 换成本机 udp2raw，原地址不再解析（下面的循环跳过）
 		if [ "${epn:-0}" != "1" ] || [ "$(grep -ci '^\[Peer\]' "${wgconf}")" != "1" ]; then
-			echo_date "❌ ${tag}: 选了经由节点时，配置里只能有一个带 Endpoint 的 [Peer]，未启动（走该线路的流量将被丢弃）"
+			echo_date "❌ ${tag}: 启用 udp2raw 时，配置里只能有一个带 Endpoint 的 [Peer]，未启动（走该线路的流量将被丢弃）"
 			return 1
 		fi
-		vtarget=$(fss_wg_via_target "${id}")
-		if [ -z "${vtarget}" ]; then
-			echo_date "❌ ${tag}: 落地 WG 地址格式错误（应为 主机:端口），未启动（走该线路的流量将被丢弃）"
+		if [ ! -x "${FSS_WG_U2R_BIN}" ]; then
+			echo_date "❌ ${tag}: 没有找到 udp2raw 程序（${FSS_WG_U2R_BIN}），未启动（走该线路的流量将被丢弃）"
 			return 1
 		fi
-		sed -i "s|__FSS_EP1__|127.0.0.1:$(fss_wg_via_port "${id}")|" "${wgconf}"
-		# 本机 xray 的 UDP 转发空闲久了会被回收，回收后对端的包送不回来；没配保活就补一个
+		u2r_srv=$(fss_wg_u2r_server "${id}")
+		if [ -z "${u2r_srv}" ]; then
+			echo_date "❌ ${tag}: udp2raw 服务端地址格式错误（应为 主机:端口），未启动（走该线路的流量将被丢弃）"
+			return 1
+		fi
+		local u2r_ip=$(__fss_wg_resolve_v4 "${u2r_srv%:*}")
+		if [ -z "${u2r_ip}" ]; then
+			echo_date "❌ ${tag}: udp2raw 服务端 ${u2r_srv%:*} 解析失败，未启动（走该线路的流量将被丢弃）"
+			return 1
+		fi
+		u2r_remote="${u2r_ip}:${u2r_srv##*:}"
+		__fss_wg_u2r_prepare "${id}" "${u2r_remote}"
+		case "$?" in
+		0) : ;;
+		2)
+			echo_date "❌ ${tag}: udp2raw 额外参数不合法（只能是 udp2raw 选项，且不能覆盖插件自己设置的选项），未启动（走该线路的流量将被丢弃）"
+			return 1
+			;;
+		3)
+			echo_date "❌ ${tag}: udp2raw 伪装模式 / 加密 / 校验的值无效，请重新编辑线路，未启动（走该线路的流量将被丢弃）"
+			return 1
+			;;
+		*)
+			echo_date "❌ ${tag}: udp2raw 密码为空或数据损坏，未启动（走该线路的流量将被丢弃）"
+			return 1
+			;;
+		esac
+		sed -i "s|__FSS_EP1__|127.0.0.1:$(fss_wg_u2r_port "${id}")|" "${wgconf}"
+		# udp2raw 本地的 UDP 会话空闲久了会被回收；没配保活就补一个
 		if ! grep -qi '^PersistentKeepalive' "${wgconf}"; then
 			awk '{ print } tolower($0) == "[peer]" { print "PersistentKeepalive = 25" }' "${wgconf}" > "${wgconf}.tmp" && mv -f "${wgconf}.tmp" "${wgconf}"
 		fi
-		local vname=$(fss_get_node_field_plain "${via}" name 2>/dev/null)
-		vinfo=", 经由节点 #${via}(${vname:-节点不存在}) → 落地 ${vtarget}"
+		case "${mtu}" in *[!0-9]*) mtu="" ;; esac
+		if [ -z "${mtu}" ] || [ "${mtu}" -gt "${FSS_WG_U2R_MTU}" ]; then
+			[ -n "${mtu}" ] && echo_date "ℹ️ ${tag}: 经 udp2raw 后每个包要多占几十字节，MTU ${mtu} 自动降到 ${FSS_WG_U2R_MTU}（配置里写更小的值会照用）"
+			mtu="${FSS_WG_U2R_MTU}"
+		fi
+		vinfo=", 经 udp2raw → ${u2r_srv}"
+		[ "${u2r_ip}" != "${u2r_srv%:*}" ] && vinfo="${vinfo}(${u2r_ip})"
+		vinfo="${vinfo} $(__fss_wg_u2r_opt "${id}" mode)/$(__fss_wg_u2r_opt "${id}" cipher)/$(__fss_wg_u2r_opt "${id}" auth)"
 		epn=0
 	fi
 
@@ -304,10 +490,14 @@ __fss_wg_start_line() {
 	# 回程包从 WG 接口进来、源地址是公网目标；按主路由表反查不走 WG，严格反向路径过滤会把它丢掉
 	echo 0 > /proc/sys/net/ipv4/conf/${ifn}/rp_filter 2>/dev/null
 	ip route replace default dev "${ifn}" table "${tbl}"
+	[ -n "${u2r}" ] && __fss_wg_u2r_start "${id}" "${u2r_remote}" "$(__fss_wg_u2r_opt "${id}" mode)"
 	echo_date "✅ ${tag}: 已启动 (${ifn}, 地址 ${addr}, MTU ${mtu:-1420}${vinfo})"
-	# 经由入站由分流配置生成；生成失败回退基线、或主节点类型不走分流生成时，本机 xray 不会监听这个端口
-	if [ -n "${via}" ] && ! netstat -lnu 2>/dev/null | grep -q "127\.0\.0\.1:$(fss_wg_via_port "${id}")[[:space:]]"; then
-		echo_date "❌ ${tag}: 本机 xray 没有监听经由入站 127.0.0.1:$(fss_wg_via_port "${id}")（分流配置未生成或已回退），该线路暂不可用（流量丢弃）"
+	if [ -n "${u2r}" ]; then
+		if __fss_wg_u2r_ready "${id}"; then
+			echo_date "✅ ${tag}: udp2raw 已连上服务端 ${u2r_remote}"
+		else
+			echo_date "⚠️ ${tag}: udp2raw 暂未连上服务端 ${u2r_remote}（会一直自动重试）。请核对服务端是否在运行，以及地址 / 密码 / 伪装模式 / 加密 / 校验是否与服务端一致；日志 ${FSS_WG_RUN_DIR}/u2r_${id}.log"
+		fi
 	fi
 	return 0
 }
@@ -315,6 +505,7 @@ __fss_wg_start_line() {
 # 删除本插件建立的全部 WG 接口、策略路由规则与路由表
 fss_wg_stop_all() {
 	local ifn="" p=""
+	__fss_wg_u2r_stop_all
 	for ifn in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E "^${FSS_WG_IF_PREFIX}[0-9]+$"); do
 		ip link del "${ifn}" >/dev/null 2>&1
 	done
@@ -349,7 +540,12 @@ fss_wg_start_all() {
 # 用 fsswg+ 通配所有线路，规则数与线路数量无关。
 fss_wg_load_iptables() {
 	[ -n "$(fss_wg_line_ids)" ] || return 0
-	local w="${FSS_WG_IF_PREFIX}+"
+	local w="${FSS_WG_IF_PREFIX}+" _ifn=""
+	# 固件重载防火墙（宽带重拨、改固件设置等）会把各接口 rp_filter 改回 1，WG 回包的源地址是公网目标，
+	# 严格反向路径过滤会把它丢掉，线路就断到下次重启插件（实测）。这里随防火墙规则一起改回 0
+	for _ifn in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E "^${FSS_WG_IF_PREFIX}[0-9]+$"); do
+		echo 0 > /proc/sys/net/ipv4/conf/${_ifn}/rp_filter 2>/dev/null
+	done
 	# nat：LAN 源地址出 WG 前伪装成 WG 地址（对端只认 WG 地址回包）
 	iptables -t nat -N FSS_WG_NAT >/dev/null 2>&1
 	iptables -t nat -F FSS_WG_NAT
@@ -389,6 +585,8 @@ fss_wg_load_iptables() {
 	iptables -F FSS_WG_IN
 	iptables -A FSS_WG_IN -i "${w}" -m state --state RELATED,ESTABLISHED -j ACCEPT
 	iptables -C INPUT -j FSS_WG_IN >/dev/null 2>&1 || iptables -I INPUT -j FSS_WG_IN
+	# udp2raw 拦截规则（防火墙重载会清空 filter 表）
+	ls "${FSS_WG_RUN_DIR}"/u2r_*.match >/dev/null 2>&1 && __fss_wg_u2r_iptables
 }
 
 fss_wg_flush_iptables() {
@@ -404,6 +602,7 @@ fss_wg_flush_iptables() {
 	iptables -X FSS_WG_FWD >/dev/null 2>&1
 	iptables -F FSS_WG_IN >/dev/null 2>&1
 	iptables -X FSS_WG_IN >/dev/null 2>&1
+	__fss_wg_u2r_iptables_flush
 }
 
 # ---------------------------------------------------------------------------

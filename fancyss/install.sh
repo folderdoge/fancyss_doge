@@ -2783,6 +2783,8 @@ install_now(){
 	migrate_split_routing_v3
 	# FORK doge.14-beta.6: 修 UDP 回归——内置 Mode 误种 udp_proxy=0 一次性修正为 1（幂等）
 	repair_builtin_udp_proxy_v1
+	# FORK doge.14-beta.28：WG 线路「经由节点」已移除（改为 udp2raw 伪装），清掉遗留的 _via / _via_target（幂等，没有就空跑）
+	dbus list ss_wg_line_ 2>/dev/null | cut -d= -f1 | grep -E '^ss_wg_line_[0-9]+_via(_target)?$' | while read -r k; do dbus remove "$k"; done
 	# FORK doge.14: Xray 移除 allowInsecure —— 对升级前开着 cert-skip 的节点一次性提示（幂等）
 	notify_allowinsecure_removed_v1
 	# FORK: allowInsecure 字段已退役——一次性清理存量节点的 *_ai 残留 + 遗留旧键（幂等，须在 notify 之后）

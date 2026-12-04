@@ -1204,7 +1204,7 @@ function openssHint(itemNum, flag) {
 		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>代理节点</b>：照旧经代理程序（这类协议原理上无法透传握手，tcping 仍只量到路由器）<br /><br />";
 		statusmenu += "<b><font color='#CC0066'>代价：</font></b>域名规则改按 DNS 解析出的 IP 匹配——只对 DNS 经过路由器的设备有效（设备自己用 DoH / 私人 DNS 时域名规则不命中）；多个网站共用同一个 CDN IP 时会一起命中；域名超过 3 万条的规则（如内置大陆白名单）只按其中的 IP 段匹配。<br /><br />";
 		statusmenu += "<b><font color='#CC0066'>WG 线路：</font></b>粘贴 WireGuard 客户端配置即可（需 388 及以上固件）。线路故障时，走这条线路的流量会被丢弃，不会自动改走直连（插件重启 / 防火墙重载的那几秒与普通代理一样不在保护范围内）。没开 IP 层分流的 Mode 也能选 WG 线路，只是 tcping 不是真实值。<br /><br />";
-		statusmenu += "<b><font color='#669900'>经由节点（线路对 UDP 限速时用）：</font></b>WG 线路里选一个 VMess / VLESS / Trojan 节点后，WG 的包先经该节点（TCP）送到落地，再由落地交给它本机（或指定地址）上的 WG 服务端。里面的 WG 仍是端到端的，tcping 照样是真实值；但路由器要多转发一层，速度上限比直连 WG 低（32 位路由器实测约 50~60 Mbps）。落地需要允许该节点把 UDP 转发到 WG 服务端地址。";
+		statusmenu += "<b><font color='#669900'>udp2raw 伪装（线路对 UDP 限速时用）：</font></b>在 WG 线路里启用后，WG 的 UDP 包先交给路由器上的 udp2raw，伪装成 TCP 报文发给你自己部署的 udp2raw 服务端，再由服务端交给 WG 服务端。伪装后的报文没有 TCP 的重传和排队，不会出现「TCP 里套 TCP」反复重传的问题；里面的 WG 仍是端到端的，tcping 照样是真实值。伪装模式、加密、校验、密码要和服务端完全一致；中间要经过中转的话，中转必须是内核端口转发（iptables / nftables 的 DNAT）。";
 		_caption = "WG 线路 / IP 层分流";
 	}
 	return overlib(statusmenu, OFFSETX, 30, OFFSETY, 10, RIGHT, STICKY, WIDTH, 'width', CAPTION, _caption, CLOSETITLE, '');

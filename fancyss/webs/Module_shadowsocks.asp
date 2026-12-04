@@ -1818,8 +1818,7 @@ function collect_node_reference_delete_impact(nodeId) {
 		current: get_saved_current_node_id() == nodeId,
 		shuntDefault: false,
 		shuntRuleCount: 0,
-		splitRules: [],
-		wgVia: []
+		splitRules: []
 	};
 	if (!nodeId) {
 		return impact;
@@ -1851,13 +1850,10 @@ function collect_node_reference_delete_impact(nodeId) {
 			}
 		}
 	}
-	// FORK doge.14.x：经由此节点的 WG 线路（不自动改写，删除后该线路断开）
-	if (typeof split_v2_wg_line_ids === 'function') {
-		var _wids = split_v2_wg_line_ids();
-		for (var wi = 0; wi < _wids.length; wi++) {
-			if (String(db_ss['ss_wg_line_' + _wids[wi] + '_via'] || '') === nodeId) impact.wgVia.push(_wids[wi]);
-		}
-	}
+	// FORK doge.14.x：DNS 代理节点引用（落地被删 → 跟随主节点(空)；前置被删 → 直接用落地节点）
+	var dnsAct = String(db_ss['ss_dns_proxy_node'] || '');
+	var dnsHit = match_split_action_node(dnsAct, nodeId);
+	if (dnsHit) impact.dnsProxy = {role: dnsHit.role, oldAction: dnsAct, newAction: (dnsHit.newAction === 'proxy_main' ? '' : dnsHit.newAction)};
 	return impact;
 }
 function show_deleted_node_reference_notice(nodeName, impact, nextCurrentId) {
@@ -1892,10 +1888,10 @@ function show_deleted_node_reference_notice(nodeName, impact, nextCurrentId) {
 			lines.push("分流配置中有 " + frontHits + " 处「前置引用」原本指向【" + nodeName + "】，已自动降级为「直连落地节点」(proxy_chain -> proxy_node)。");
 		}
 	}
-	if (impact.wgVia && impact.wgVia.length > 0) {
-		var wgLabels = [];
-		for (var wvi = 0; wvi < impact.wgVia.length; wvi++) wgLabels.push(split_v2_wg_line_label(impact.wgVia[wvi]));
-		lines.push("WG 线路【" + wgLabels.join("、") + "】经由【" + nodeName + "】，重启代理后这些线路将断开（流量丢弃，不会漏到宽带），请编辑线路重新选择经由节点。");
+	if (impact.dnsProxy) { // FORK doge.14.x
+		lines.push(impact.dnsProxy.newAction
+			? ("DNS 代理节点的前置节点原本是【" + nodeName + "】，已自动改为不用前置。")
+			: ("DNS 代理节点原本是【" + nodeName + "】，已自动改为「跟随主节点」。"));
 	}
 	if (!lines.length) {
 		return;
@@ -6018,6 +6014,7 @@ function get_dbus_data(cb) {
 					generate_node_info();
 					// generate options for node select
 					refresh_options();
+					if (typeof render_dns_proxy_node_picker === "function") render_dns_proxy_node_picker(); // FORK doge.14.x DNS 代理节点
 					sync_shunt_state_from_dbus();
 					// generate node table
 					refresh_html();
@@ -7050,11 +7047,10 @@ function render_split_wg_list() {
 		html += '<div class="split-chip-row">';
 		html += '<span class="split-chip src" title="' + split_v2_html_escape(ep) + '">对端 ' + split_v2_html_escape(ep) + '</span>';
 		html += '<span class="split-chip src" title="' + split_v2_html_escape(addr) + '">地址 ' + split_v2_html_escape(addr) + '</span>';
-		var via = db_ss['ss_wg_line_' + id + '_via'] || '';
-		if (via) {
-			var vt = db_ss['ss_wg_line_' + id + '_via_target'] || '';
-			var viaLbl = split_v2_wg_via_label(via, vt ? vt.replace(/^.*:/, '') : split_v2_wg_conf_ep_port(conf));
-			html += '<span class="split-chip ' + (viaLbl.indexOf('⚠️') === 0 ? 'off' : 'on') + '" title="' + split_v2_html_escape(viaLbl) + '">经由 ' + split_v2_html_escape(viaLbl) + '</span>';
+		var u2r = split_v2_wg_u2r_data(id);
+		if (u2r.on) {
+			var u2rLbl = u2r.server + ' ' + (u2r.mode || 'faketcp') + '/' + (u2r.cipher || 'aes128cbc') + '/' + (u2r.auth || 'md5');
+			html += '<span class="split-chip on" title="' + split_v2_html_escape(u2rLbl) + '">udp2raw ' + split_v2_html_escape(u2r.server) + '</span>';
 		}
 		html += '<span class="split-chip ' + (users.length ? 'on' : 'off') + '" title="' + split_v2_html_escape(users.join('、')) + '">' + (users.length ? ('被 ' + users.length + ' 个 Mode 使用') : '未被使用') + '</span>';
 		html += '</div></div>';
@@ -7063,15 +7059,21 @@ function render_split_wg_list() {
 	$wrap.html(html);
 }
 
-// WG 线路持久化（→ ss_wg_line_save.sh，模式同 split_v2_rule_persist）
-function split_v2_wg_persist(op, id, name, confB64, via, viaTarget, cb) {
+// WG 线路持久化（→ ss_wg_line_save.sh，模式同 split_v2_rule_persist）；u2r = udp2raw 参数（delete 时传 null）
+function split_v2_wg_persist(op, id, name, confB64, u2r, cb) {
+	u2r = u2r || {};
 	var fields = {
 		ss_wg_line_save_op: op,
 		ss_wg_line_save_id: (id == null) ? '' : String(id),
 		ss_wg_line_save_name: name || '',
 		ss_wg_line_save_conf_b64: confB64 || '',
-		ss_wg_line_save_via: via || '',
-		ss_wg_line_save_via_target: viaTarget || ''
+		ss_wg_line_save_u2r: u2r.on ? '1' : '',
+		ss_wg_line_save_u2r_server: u2r.server || '',
+		ss_wg_line_save_u2r_key: u2r.key_b64 || '',
+		ss_wg_line_save_u2r_mode: u2r.mode || '',
+		ss_wg_line_save_u2r_cipher: u2r.cipher || '',
+		ss_wg_line_save_u2r_auth: u2r.auth || '',
+		ss_wg_line_save_u2r_extra: u2r.extra || ''
 	};
 	var reqId = parseInt(Math.random() * 1e8);
 	$.ajax({
@@ -7107,118 +7109,92 @@ function split_v2_wg_persist(op, id, name, confB64, via, viaTarget, cb) {
 
 var _wgDlgState = {id: null};
 
+// udp2raw 选项；第一项是 udp2raw 自己的默认值（服务端只配了 -k 时也能对上）
+var SPLIT_WG_U2R_MODES = [['faketcp', 'faketcp（默认）'], ['easy-faketcp', 'easy-faketcp'], ['udp', 'udp'], ['icmp', 'icmp']];
+var SPLIT_WG_U2R_CIPHERS = [['aes128cbc', 'aes128cbc（默认）'], ['aes128cfb', 'aes128cfb'], ['xor', 'xor'], ['none', 'none（不加密）']];
+var SPLIT_WG_U2R_AUTHS = [['md5', 'md5（默认）'], ['hmac_sha1', 'hmac_sha1'], ['crc32', 'crc32'], ['simple', 'simple'], ['none', 'none（不校验）']];
+// 额外参数里不允许的选项（插件自己设置），口径同 ss_wg_line.sh / ss_wg_line_save.sh
+var SPLIT_WG_U2R_RESERVED = /^(-c|-s|-l|-r|-k|--key|-a|--auto-rule|-g|--gen-rule|--gen-add|--keep-rule|--clear|--conf-file|--raw-mode|--cipher-mode|--auth-mode|--log-level|--fifo|-h|--help)$/;
+
+function split_v2_wg_u2r_data(id) {
+	var p = 'ss_wg_line_' + id + '_u2r';
+	return {
+		on: String(db_ss[p] || '') === '1',
+		server: db_ss[p + '_server'] || '',
+		key: split_v2_b64_decode(db_ss[p + '_key'] || ''),
+		mode: db_ss[p + '_mode'] || '',
+		cipher: db_ss[p + '_cipher'] || '',
+		auth: db_ss[p + '_auth'] || '',
+		extra: db_ss[p + '_extra'] || ''
+	};
+}
+
 function split_v2_new_wg_line() {
-	split_v2_open_wg_dialog(null, {name: 'WG 线路', conf: '', via: '', via_target: ''});
+	split_v2_open_wg_dialog(null, {name: 'WG 线路', conf: '', u2r: {}});
 }
 
 function split_v2_edit_wg_line(id) {
 	split_v2_open_wg_dialog(id, {
 		name: db_ss['ss_wg_line_' + id + '_name'] || '',
 		conf: split_v2_b64_decode(db_ss['ss_wg_line_' + id + '_conf'] || ''),
-		via: db_ss['ss_wg_line_' + id + '_via'] || '',
-		via_target: db_ss['ss_wg_line_' + id + '_via_target'] || ''
+		u2r: split_v2_wg_u2r_data(id)
 	});
 }
 
-// 经由节点只列 VMess / VLESS / Trojan：它们的 UDP 装在 TCP 里传；SS / Hysteria2 的 UDP 仍以 UDP 发出，绕不开 UDP 限速
-function split_v2_wg_via_eligible(nodeId) {
-	var c = (typeof confs !== 'undefined') ? confs[nodeId] : null;
-	return !!(c && (c.type == '3' || c.type == '4' || c.type == '5'));
-}
-
-function split_v2_wg_via_main_id() {
-	return String((typeof get_saved_current_node_id === 'function') ? (get_saved_current_node_id() || '') : (db_ss['ssconf_basic_node'] || ''));
-}
-
-// 非主节点经由时，后端用 ss_split_node_outbound.sh 构建出站：只支持 tcp / ws / grpc 传输、none / tls 加密，
-// 不支持自定义 JSON / Trojan 插件；主节点则按完整配置连接（out_main）
-function split_v2_wg_via_buildable(c) {
-	if (c.type == '3') return c.v2ray_use_json != '1' && /^(tcp|ws|grpc)$/.test(c.v2ray_network || 'tcp');
-	if (c.type == '4') return c.xray_use_json != '1' && /^(tcp|ws|grpc)$/.test(c.xray_network || 'tcp') && /^(none|tls)$/.test(c.xray_network_security || 'none');
-	if (c.type == '5') return !c.trojan_plugin || c.trojan_plugin == 'none' || c.trojan_plugin == '0';
-	return false;
-}
-
-// 经由该节点时 xray 是否拒转 UDP 443（XTLS rejected UDP/443），口径同 ssconfig.sh 2b：
-// VLESS Vision 流控（主节点无加密且非 vless 或 encryption=none 时实际不带 flow）；VMess 主节点开 Mux
-function split_v2_wg_via_rejects_443(nodeId) {
-	var c = (typeof confs !== 'undefined') ? confs[nodeId] : null;
-	if (!c) return '';
-	var isMain = (String(nodeId) === split_v2_wg_via_main_id());
-	if (c.type == '4') {
-		var flow = String(c.xray_flow || '');
-		var sec = String(c.xray_network_security || 'none');
-		if (isMain && sec != 'tls' && sec != 'reality' && ((c.xray_prot || 'vless') != 'vless' || (c.xray_encryption || 'none') == 'none')) flow = '';
-		if (flow.indexOf('vision') >= 0 && flow !== 'xtls-rprx-vision-udp443') return 'VLESS Vision 流控';
+// 额外参数不合法时返回原因，合法返回空串
+function split_v2_wg_u2r_extra_error(extra) {
+	if (!extra) return '';
+	if (/[^A-Za-z0-9 ._:\/,-]/.test(extra)) return 'udp2raw 额外参数只能包含字母、数字、空格和 . _ : / , -';
+	var toks = extra.split(' ');
+	if (toks[0].charAt(0) !== '-') return 'udp2raw 额外参数要以 - 开头的选项开始（如 --fix-gro）';
+	for (var i = 0; i < toks.length; i++) {
+		if (SPLIT_WG_U2R_RESERVED.test(toks[i])) return 'udp2raw 额外参数里不能写 ' + toks[i] + '（插件会自动设置）';
 	}
-	if (c.type == '3' && isMain && c.v2ray_mux_enable == '1') return 'Mux 多路复用';
 	return '';
 }
 
-// 以「⚠️」开头表示该线路现在用不了或绕不开 UDP 限速（卡片 chip 标灰）；port = 落地 WG 端口（可省略）
-function split_v2_wg_via_label(nodeId, port) {
-	var c = (typeof confs !== 'undefined') ? confs[nodeId] : null;
-	if (!c) return '⚠️ 节点缺失 #' + nodeId;
-	var lbl = node_option_label(nodeId);
-	if (!split_v2_wg_via_eligible(nodeId)) return '⚠️ 不支持的节点类型 ' + lbl;
-	var bad443 = (String(port || '') === '443') ? split_v2_wg_via_rejects_443(nodeId) : '';
-	if (bad443) return '⚠️ ' + lbl + '（' + bad443 + '不转发 UDP 443）';
-	if (String(nodeId) === split_v2_wg_via_main_id()) {
-		var fid = String(db_ss['ssconf_basic_node_front'] || '');
-		var fc = (fid && typeof confs !== 'undefined') ? confs[fid] : null;
-		var net = (c.type == '3') ? c.v2ray_network : c.xray_network;
-		if (fc && fc.type == '8') return '⚠️ ' + lbl + '（当前主节点，前置为 Hysteria2，外层仍是 UDP）';
-		if (net == 'kcp' || net == 'quic') return '⚠️ ' + lbl + '（当前主节点，传输 ' + net + ' 仍是 UDP）';
-		return lbl + '（当前主节点）';
-	}
-	if (!split_v2_wg_via_buildable(c)) return '⚠️ ' + lbl + '（仅设为主节点时可用）';
-	return lbl;
+// 下拉填值；存量值不在选项里时插占位项保留原值（CLAUDE.md 硬规则 #9），保存时由后端拒收、不会被悄悄改成默认值
+function split_v2_wg_fill_select(sel, opts, val) {
+	var $s = $(sel);
+	for (var i = 0; i < opts.length; i++) $s.append($('<option>', {value: opts[i][0], text: opts[i][1]}));
+	val = String(val || opts[0][0]);
+	if ($s.find('option[value="' + val + '"]').length === 0) $s.append($('<option>', {value: val, text: val + '（无效值）', 'data-stale': '1'}));
+	$s.val(val);
 }
 
-// 配置里第一个 Endpoint 的端口（与后端一样先去掉行尾 # 注释）
-function split_v2_wg_conf_ep_port(conf) {
-	var m = /^\s*Endpoint\s*=\s*([^#\r\n]*)/mi.exec(conf || '');
-	var pm = /:([1-9]\d{0,4})$/.exec(m ? $.trim(m[1]) : '');
-	return pm ? pm[1] : '';
-}
-
-function split_v2_wg_via_changed() {
-	var on = !!$('#wg_dlg_via').val();
-	$('#wg_dlg_via_target_row').toggle(on);
-	var port = split_v2_wg_conf_ep_port($('#wg_dlg_conf').val()) || '<Endpoint 端口>';
-	$('#wg_dlg_via_target').attr('placeholder', '留空 = 127.0.0.1:' + port);
+function split_v2_wg_u2r_toggle() {
+	$('.wg-dlg-u2r-row').toggle($('#wg_dlg_u2r').prop('checked'));
 }
 
 function split_v2_open_wg_dialog(id, data) {
 	_wgDlgState.id = id;
+	var u = data.u2r || {};
+	var esc = split_v2_html_escape;
+	var tip = '<div style="color:#888;font-size:11px;padding-top:4px;line-height:1.6;">';
 	var title = (id == null) ? '添加 WG 线路' : ('编辑 WG 线路 #' + id);
 	var html = '<table>';
-	html += '<tr><th>名称</th><td><input type="text" id="wg_dlg_name" value="' + split_v2_html_escape(data.name) + '" maxlength="40" /></td></tr>';
+	html += '<tr><th>名称</th><td><input type="text" id="wg_dlg_name" value="' + esc(data.name) + '" maxlength="40" /></td></tr>';
 	html += '<tr><th>WireGuard 配置<br><span style="color:#888;font-size:11px;font-weight:normal;">粘贴客户端 .conf<br>全文（wg-quick 格式）</span></th>';
 	html += '<td><textarea id="wg_dlg_conf" rows="14" style="width:95%;font-family:monospace;font-size:12px;" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.0.0.2/32&#10;MTU = 1420&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = vpn.example.com:51820&#10;AllowedIPs = 0.0.0.0/0&#10;PersistentKeepalive = 25"></textarea>';
 	html += '<div style="color:#888;font-size:11px;padding-top:4px;line-height:1.6;">需 388 及以上固件（内核自带 WireGuard）。AllowedIPs 需包含要走这条线路的目标（一般填 0.0.0.0/0）；DNS / PostUp 等 wg-quick 专有项会被忽略。<br>线路故障时，走这条线路的流量会被<b>丢弃</b>，不会自动改走直连（插件重启 / 防火墙重载的那几秒与普通代理一样不在保护范围内）。</div></td></tr>';
-	html += '<tr><th>经由节点</th><td><select id="wg_dlg_via" onchange="split_v2_wg_via_changed();"></select>';
-	html += '<div style="color:#888;font-size:11px;padding-top:4px;line-height:1.6;">线路对 UDP 限速时用：WG 的包先经这个节点（TCP）送到落地，再由落地交给下面地址上的 WG 服务端。里面的 WG 仍是端到端的，tcping 照样是真实延迟；路由器多做一层加密，速度上限会低一些。<br>只列 VMess / VLESS / Trojan 节点。选当前主节点时按主节点的完整配置连接（含前置节点；前置是 Hysteria2 时外层仍是 UDP）；其它节点只支持 tcp / ws / grpc 传输、none / tls 加密（不支持 REALITY 和自定义 JSON）。开了 VLESS Vision 流控的节点不转发 UDP 443，落地 WG 端口不能是 443。</div></td></tr>';
-	html += '<tr id="wg_dlg_via_target_row"><th>落地上的 WG 地址</th><td><input type="text" id="wg_dlg_via_target" maxlength="80" style="width:60%;" value="' + split_v2_html_escape(data.via_target || '') + '" />';
-	html += '<div style="color:#888;font-size:11px;padding-top:4px;line-height:1.6;">格式 主机:端口。落地节点收到包后转发到这里；WG 服务端和节点服务端在同一台机器时用 127.0.0.1。落地的 xray 若屏蔽了发往内网 / 127.0.0.1 的流量（常见于 geoip:private 规则），需要放行这个地址。</div></td></tr>';
+	html += '<tr><th>udp2raw 伪装</th><td><label><input type="checkbox" id="wg_dlg_u2r" onchange="split_v2_wg_u2r_toggle();"' + (u.on ? ' checked' : '') + ' /> 启用（线路对 UDP 限速 / QoS 时用）</label>';
+	html += tip + 'WG 的 UDP 包先交给路由器上的 udp2raw，伪装成 TCP 报文发到 udp2raw 服务端，再由服务端交给 WG 服务端。伪装后的报文没有 TCP 的重传和排队，不会出现「TCP 里套 TCP」反复重传的问题；也不经过代理节点。<br>需要自己在服务器上运行 udp2raw 服务端，下面的伪装模式、加密、校验、密码必须和服务端<b>完全一致</b>。启用后配置里只能有一个 [Peer]，WG 的 MTU 超过 1320 时自动降到 1320。</div></td></tr>';
+	html += '<tr class="wg-dlg-u2r-row"><th>服务端地址</th><td><input type="text" id="wg_dlg_u2r_server" maxlength="80" style="width:60%;" placeholder="如 1.2.3.4:4096" value="' + esc(u.server || '') + '" />';
+	html += tip + 'udp2raw 服务端的 主机:端口（不是 WG 的 Endpoint）。中间如果要经过中转，中转必须是内核端口转发（iptables / nftables 的 DNAT）；realm、gost、haproxy 这类程序做的 TCP 转发会把伪装报文当成真 TCP 处理，连不通。</div></td></tr>';
+	html += '<tr class="wg-dlg-u2r-row"><th>密码</th><td><input type="text" id="wg_dlg_u2r_key" maxlength="64" style="width:60%;" autocomplete="off" value="' + esc(u.key || '') + '" /></td></tr>';
+	html += '<tr class="wg-dlg-u2r-row"><th>伪装模式</th><td><select id="wg_dlg_u2r_mode"></select></td></tr>';
+	html += '<tr class="wg-dlg-u2r-row"><th>加密方式</th><td><select id="wg_dlg_u2r_cipher"></select>';
+	html += tip + 'WG 本身已经加密，服务端允许的话可以两边都选 xor 或 none，省路由器 CPU。</div></td></tr>';
+	html += '<tr class="wg-dlg-u2r-row"><th>校验方式</th><td><select id="wg_dlg_u2r_auth"></select></td></tr>';
+	html += '<tr class="wg-dlg-u2r-row"><th>额外参数</th><td><input type="text" id="wg_dlg_u2r_extra" maxlength="120" style="width:80%;" placeholder="可选，如 --fix-gro" value="' + esc(u.extra || '') + '" />';
+	html += tip + '可选。服务端用了其它需要两边一致的 udp2raw 选项（如 --fix-gro、--seq-mode）时写在这里，空格分隔。<br>服务端示例：<code>udp2raw -s -l 0.0.0.0:4096 -r 127.0.0.1:51820 -k 密码 --raw-mode faketcp -a</code></div></td></tr>';
 	html += '</table>';
 	splitDlg.open(title, html, function() { return split_v2_save_wg_dialog(); }, {showApply: true, okText: '保存（下次重启代理生效）'});
 	$('#wg_dlg_conf').val(data.conf || '');
-	// 经由节点下拉；引用的节点已删 / 类型不再适用时插 stale 占位保留 id（CLAUDE.md 硬规则 #9）
-	var $v = $('#wg_dlg_via');
-	$v.append($('<option>', {value: '', text: '(不经由，直接连 Endpoint)'}));
-	if (typeof ss_nodes !== 'undefined') {
-		for (var i = 0; i < ss_nodes.length; i++) {
-			if (split_v2_wg_via_eligible(ss_nodes[i])) $v.append($('<option>', {value: String(ss_nodes[i]), text: split_v2_wg_via_label(ss_nodes[i])}));
-		}
-	}
-	var via = String(data.via || '');
-	if (via && $v.find('option[value="' + via + '"]').length === 0) {
-		$v.append($('<option>', {value: via, text: split_v2_wg_via_label(via), 'data-stale': '1'}));
-	}
-	$v.val(via);
-	$('#wg_dlg_conf').on('input', split_v2_wg_via_changed);
-	split_v2_wg_via_changed();
+	split_v2_wg_fill_select('#wg_dlg_u2r_mode', SPLIT_WG_U2R_MODES, u.mode);
+	split_v2_wg_fill_select('#wg_dlg_u2r_cipher', SPLIT_WG_U2R_CIPHERS, u.cipher);
+	split_v2_wg_fill_select('#wg_dlg_u2r_auth', SPLIT_WG_U2R_AUTHS, u.auth);
+	split_v2_wg_u2r_toggle();
 }
 
 function split_v2_save_wg_dialog() {
@@ -7230,30 +7206,40 @@ function split_v2_save_wg_dialog() {
 	for (var i = 0; i < checks.length; i++) {
 		if (!checks[i][0].test(conf)) { splitDlg.error('配置缺少 ' + checks[i][1]); return true; }
 	}
-	var via = $('#wg_dlg_via').val() || '';
-	var viaTarget = via ? $.trim($('#wg_dlg_via_target').val() || '') : '';
-	if (via) {
-		if ((conf.match(/^\s*\[Peer\]/gmi) || []).length !== 1) { splitDlg.error('选了经由节点时，配置里只能有一个 [Peer]'); return true; }
-		if (viaTarget) {
-			var vm = /^([A-Za-z0-9.-]+):([1-9]\d{0,4})$/.exec(viaTarget);
-			if (!vm || parseInt(vm[2], 10) < 1 || parseInt(vm[2], 10) > 65535) { splitDlg.error('落地上的 WG 地址格式应为 主机:端口（如 127.0.0.1:51820）'); return true; }
-		} else if (!split_v2_wg_conf_ep_port(conf)) {
-			splitDlg.error('Endpoint 里没有端口，请填写落地上的 WG 地址'); return true;
-		}
-		// VLESS Vision 流控、VMess 主节点开 Mux 时 xray 不转发 UDP 443
-		var vport = viaTarget ? viaTarget.replace(/^.*:/, '') : split_v2_wg_conf_ep_port(conf);
-		var vbad = (vport === '443') ? split_v2_wg_via_rejects_443(via) : '';
-		if (vbad) { splitDlg.error('该节点开了' + vbad + '，不转发 UDP 443 端口。请把落地 WG 端口改成 443 以外的端口，或换一个节点'); return true; }
+	// udp2raw 参数：关闭时也照存（下次打开不用重填），但填了的项照样校验
+	var u2r = {
+		on: $('#wg_dlg_u2r').prop('checked'),
+		server: $.trim($('#wg_dlg_u2r_server').val() || ''),
+		mode: $('#wg_dlg_u2r_mode').val() || '',
+		cipher: $('#wg_dlg_u2r_cipher').val() || '',
+		auth: $('#wg_dlg_u2r_auth').val() || '',
+		extra: $.trim(($('#wg_dlg_u2r_extra').val() || '').replace(/\s+/g, ' '))
+	};
+	var key = $('#wg_dlg_u2r_key').val() || '';
+	if (u2r.on) {
+		if ((conf.match(/^\s*\[Peer\]/gmi) || []).length !== 1) { splitDlg.error('启用 udp2raw 时，配置里只能有一个 [Peer]'); return true; }
+		if (!u2r.server) { splitDlg.error('请填写 udp2raw 服务端地址'); return true; }
+		if (!key) { splitDlg.error('请填写 udp2raw 密码'); return true; }
 	}
+	if (u2r.server) {
+		var sm = /^([A-Za-z0-9.-]+):([1-9]\d{0,4})$/.exec(u2r.server);
+		if (!sm || parseInt(sm[2], 10) > 65535) { splitDlg.error('udp2raw 服务端地址格式应为 主机:端口（如 1.2.3.4:4096）'); return true; }
+	}
+	// udp2raw 配置文件按行读取、会去掉首尾空格，这样的密码和服务端对不上
+	if (/[\r\n]/.test(key) || $.trim(key) !== key) { splitDlg.error('udp2raw 密码不能包含换行，首尾也不能有空格'); return true; }
+	var extraErr = split_v2_wg_u2r_extra_error(u2r.extra);
+	if (extraErr) { splitDlg.error(extraErr); return true; }
 	var confB64 = '';
-	try { confB64 = btoa(unescape(encodeURIComponent(conf))); }
-	catch (e) { splitDlg.error('配置编码失败'); return true; }
+	try {
+		confB64 = btoa(unescape(encodeURIComponent(conf)));
+		u2r.key_b64 = key ? btoa(unescape(encodeURIComponent(key))) : '';
+	} catch (e) { splitDlg.error('配置编码失败'); return true; }
 	var op = (_wgDlgState.id == null) ? 'create' : 'update';
 	var applyAfter = !!splitDlg.applyAfter;
 	splitDlg.error('保存中...');
 	$('#split_dlg_ok_btn').prop('disabled', true);
 	$('#split_dlg_ok_apply_btn').prop('disabled', true);
-	split_v2_wg_persist(op, _wgDlgState.id, name, confB64, via, viaTarget, function(ok, errmsg) {
+	split_v2_wg_persist(op, _wgDlgState.id, name, confB64, u2r, function(ok, errmsg) {
 		$('#split_dlg_ok_btn').prop('disabled', false);
 		$('#split_dlg_ok_apply_btn').prop('disabled', false);
 		if (!ok) { splitDlg.error('保存失败：' + (errmsg || '未知错误')); return; }
@@ -7276,7 +7262,7 @@ function split_v2_delete_wg_line(id) {
 		return;
 	}
 	if (!confirm('删除 WG 线路 #' + id + ' (' + name + ') ?')) return;
-	split_v2_wg_persist('delete', id, '', '', '', '', function(ok, errmsg) {
+	split_v2_wg_persist('delete', id, '', '', null, function(ok, errmsg) {
 		if (ok) return;
 		if (String(errmsg || '').indexOf('in_use:') === 0) {
 			alert('WG 线路 #' + id + ' (' + name + ') 正被以下 Mode 使用，请先在 Mode 里改掉对应动作再删除：\n\n  - ' + String(errmsg).substring(7).split(',').join('\n  - '));
@@ -8141,6 +8127,8 @@ function save() {
 	  "ss_basic_direct_asusgo",
 	  "ss_basic_direct_chndns",
 	  "ss_basic_online_ipcheck",
+	  // FORK doge.14.x: DNS 代理节点（隐藏 input，保存前由 sync_dns_proxy_node_value 从选择器回填）
+	  "ss_dns_proxy_node",
 	  // FORK doge.12 alpha.11: 整组 split 字段（ss_split_enabled / ss_split_default_mode_id / 3 个 DNS upstream）已全迁出 params_input/params_base64，通过 split_v2_persist (dummy_script.sh) 专门通道持久化，避免被任何 tab 的 save() 用 HTML 默认值 / 空值静默覆盖（修 C-CRIT-1+2 + 同模式 default_mode_id）。
 	];
 	var params_check = [
@@ -8182,6 +8170,7 @@ function save() {
 	var params_no_store = ["ss_base64_links"];
 	var aclNodeSupportsUdp = acl_current_node_supports_udp();
 	//---------------------------------------------------------------
+	if (typeof sync_dns_proxy_node_value === "function") sync_dns_proxy_node_value(); // FORK doge.14.x
 	// collect data from input
 	for (var i = 0; i < params_input.length; i++) {
 		if (E(params_input[i])) {
@@ -10298,8 +10287,17 @@ function process_schema2_node_delete_queue() {
 				fields_v2[spKey] = spe.newAction;
 			}
 		}
+		// FORK doge.14.x：DNS 代理节点引用清理合入同一次提交
+		if (deleteImpact && deleteImpact.dnsProxy) {
+			fields_v2["ss_dns_proxy_node"] = deleteImpact.dnsProxy.newAction;
+		}
 		var post_data_v2 = compfilter(get_compare_store(), fields_v2);
 		apply_schema2_node_delete_local(id);
+		// 比对完再同步本地 db_ss 并重画选择器（db_ss 是 compfilter 的比对基准，先改会把这项滤掉；不同步则主 save() 会把旧 id 写回）
+		if (deleteImpact && deleteImpact.dnsProxy) {
+			db_ss["ss_dns_proxy_node"] = deleteImpact.dnsProxy.newAction;
+			if (typeof render_dns_proxy_node_picker === "function") render_dns_proxy_node_picker();
+		}
 		set_node_table_scroll_top(nodeTableScrollTop);
 		if (!Object.keys(post_data_v2).length) {
 			set_schema2_node_delete_pending(id, false);
@@ -15581,7 +15579,7 @@ function addTr() {
 		acls[p + "_name_" + acl_node_max] = $('#' + p + "_name").val();
 		acls[p + "_mode_" + acl_node_max] = $('#' + p + "_mode").val();
 		acls[p + "_split_mode_" + acl_node_max] = $('#' + p + "_mode").val();
-		acls[p + "_mac_" + acl_node_max] = E("ss_acl_mac").value || "";
+		acls[p + "_mac_" + acl_node_max] = ""; // FORK doge.14-beta.29: 只按 IP 匹配，不再记录 MAC
 	var id = parseInt(Math.random() * 100000000);
 	var postData = {"id": id, "method": "dummy_script.sh", "params":[], "fields": acls};
 	$.ajax({
@@ -15816,19 +15814,14 @@ function get_acl_default_raw_port_from_dbus() {
 }
 
 function get_acl_source_meta(ip, mac) {
-	var ipv6Enabled = acl_ipv6_proxy_enabled();
+	// FORK doge.14-beta.29: 访问控制只按 IP / 网段匹配，不再用 MAC（mac 参数保留但不再使用）
 	if (is_acl_cidr_ip(ip)) {
 		return {
-			title: ipv6Enabled ? "CIDR规则使用IP/CIDR匹配，仅用于IPv4 ACL，不使用MAC匹配" : "CIDR规则使用IP/CIDR匹配，当前仅用于IPv4 ACL"
-		};
-	}
-	if (mac) {
-		return {
-			title: "MAC: " + String(mac).toLowerCase() + (ipv6Enabled ? "，IPv4/IPv6 ACL均按MAC匹配" : "，ACL规则为MAC匹配")
+			title: "按网段匹配：该网段内所有 IPv4 设备都走这条规则"
 		};
 	}
 	return {
-		title: ipv6Enabled ? "未记录MAC地址，当前仅按IPv4地址匹配；后台会尝试通过ARP自动补全以启用IPv6 ACL" : "未记录MAC地址，当前按IPv4地址匹配"
+		title: "按 IP 地址匹配（不看 MAC）。请在路由器 DHCP「手动指定 IP」里给该设备绑定这个 IP，否则设备换 IP 后规则对不上"
 	};
 }
 
@@ -17148,7 +17141,8 @@ function toggleKeyMask(o, show){
 			<div class="ss-card-hd"><span class="ss-card-ttl">chinadns-ng 上游 DNS</span><span class="ss-card-desc">配置国内 / 国外·可信 / 全局模式 三轨上游 DNS（按各 Mode 的 dns_mode 选择走哪轨）</span></div>
 			<table id="table_dns_chinadns" width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable ss-card-tbl">
 				<tbody>
-					<tr><th width="30%">国内 DNS upstream</th><td><textarea id="ss_split_dns_china_upstream" style="display:none;"></textarea><div id="rows_ss_split_dns_china_upstream" class="dns-up-rows"></div><a class="ss_btn dns-up-add" style="cursor:pointer;" onclick="add_dns_upstream_row('ss_split_dns_china_upstream','',true)">+ 添加</a></td></tr>
+					<tr><th width="30%">DNS 代理节点</th><td><input type="hidden" id="ss_dns_proxy_node" value=""><div id="dns_proxy_node_picker"></div><div class="dns-proxy-note">国外 / 可信 DNS 与全局模式 DNS 经代理查询时走的节点。默认「跟随主节点」；选了别的节点后，只有 DNS 查询改走它，网页等其它流量仍按各 Mode 的设置走。</div></td></tr>
+					<tr><th>国内 DNS upstream</th><td><textarea id="ss_split_dns_china_upstream" style="display:none;"></textarea><div id="rows_ss_split_dns_china_upstream" class="dns-up-rows"></div><a class="ss_btn dns-up-add" style="cursor:pointer;" onclick="add_dns_upstream_row('ss_split_dns_china_upstream','',true)">+ 添加</a></td></tr>
 					<tr><th>国外 / 可信 DNS upstream</th><td><textarea id="ss_split_dns_overseas_upstream" style="display:none;"></textarea><div id="rows_ss_split_dns_overseas_upstream" class="dns-up-rows"></div><a class="ss_btn dns-up-add" style="cursor:pointer;" onclick="add_dns_upstream_row('ss_split_dns_overseas_upstream','',true)">+ 添加</a></td></tr>
 					<tr><th>全局模式 DNS upstream</th><td><textarea id="ss_split_dns_global_upstream" style="display:none;"></textarea><div id="rows_ss_split_dns_global_upstream" class="dns-up-rows"></div><a class="ss_btn dns-up-add" style="cursor:pointer;" onclick="add_dns_upstream_row('ss_split_dns_global_upstream','',true)">+ 添加</a></td></tr>
 					<tr><td colspan="2" style="font-size:11px;color:#9fb0c6;padding:6px 2px;line-height:1.6;">分流实例：国内域名走「国内 upstream」、国外域名走「国外 / 可信 upstream」（经代理）；全局实例：所有域名走「全局 upstream」（经代理）。每个 Mode 通过 dns_mode 字段选择走哪一轨。全局模式可配置多个上游（并发查询取最快），建议至少 2 个以防单个上游不可达。<br>⚠️ 国外 / 可信与全局模式 DNS 经代理，仅支持 TCP 与 DoT 加密（UDP 在代理下不可靠，已移除该选项；老配置自动按 TCP 处理）。国内 DNS 直连，支持 UDP / TCP / DoT。</td></tr>
@@ -17179,6 +17173,13 @@ function toggleKeyMask(o, show){
 .dns-up-del{flex:0 0 auto;width:30px;height:30px;line-height:28px;text-align:center;border-radius:8px;color:#ff9aab;border:1px solid rgba(255,154,171,0.32);font-size:17px;text-decoration:none;cursor:pointer;}
 .dns-up-del:hover{background:rgba(255,90,120,0.18);color:#ff5a78;border-color:rgba(255,90,120,0.55);}
 .dns-up-add{margin-top:2px !important;}
+#dns_proxy_node_picker{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
+#dns_proxy_node_picker select{height:34px;box-sizing:border-box;font-size:13px;border-radius:8px;border:1px solid rgba(110,168,254,0.28);background-color:#172230;color:#e6eef8;padding:0 10px;max-width:260px;}
+#dns_proxy_node_picker select option{background-color:#172230;color:#e6eef8;}
+#dns_proxy_node_picker .act-pick{display:inline-flex;align-items:center;gap:4px;}
+#dns_proxy_node_picker .act-pick.act-hidden{display:none;}
+#dns_proxy_node_picker .act-pick-lbl{color:#8aa0b8;font-size:12px;white-space:nowrap;}
+.dns-proxy-note{font-size:11px;color:#9fb0c6;line-height:1.6;margin-top:6px;}
 </style>
 <script type="text/javascript">
 /* doge.14: chinadns-ng 上游 DNS —— 每行【协议(模式) + 地址(IP)】，地址框右侧带一个小的「预设」下拉，
@@ -17349,6 +17350,34 @@ function render_dns_upstream_rows() {
   render_one_dns_upstream("ss_split_dns_china_upstream");
   render_one_dns_upstream("ss_split_dns_overseas_upstream");
   render_one_dns_upstream("ss_split_dns_global_upstream");
+}
+/* FORK doge.14.x DNS 代理节点（dbus ss_dns_proxy_node）：复用分流 Mode 的动作选择器（节点 / 链式 / WG 线路），
+   去掉直连 / 屏蔽；「跟随主节点」存空值（后端照旧走主节点）。值经隐藏 input 由主 save() 的 params_input 写 dbus。
+   每次按 db_ss 重画（不读隐藏 input 旧值），删节点改写后不会把旧 id 写回。 */
+var DNS_PROXY_PREFIX = "dns_proxy_act";
+function dns_proxy_normalize_action(a) {
+  a = String(a == null ? "" : a);
+  var m = a.match(/^proxy_chain::([0-9]+)$/);            // 链式没选前置 = 直接用落地节点
+  if (m) a = "proxy_node:" + m[1];
+  if (!/^(proxy_node:[0-9]+|proxy_chain:[0-9]+:[0-9]+|wg:[0-9]+)$/.test(a)) a = "";
+  return a;
+}
+function render_dns_proxy_node_picker() {
+  var box = document.getElementById("dns_proxy_node_picker");
+  var hid = document.getElementById("ss_dns_proxy_node");
+  if (!box || !hid || typeof split_v2_build_action_html !== "function") return;
+  var v = dns_proxy_normalize_action((typeof db_ss !== "undefined" && db_ss) ? db_ss["ss_dns_proxy_node"] : "");
+  hid.value = v;
+  box.innerHTML = split_v2_build_action_html(DNS_PROXY_PREFIX, "", false);
+  var $t = $("#" + DNS_PROXY_PREFIX + "_type");
+  $t.find('option[value="direct"],option[value="reject"]').remove();
+  $t.find('option[value="proxy_main"]').text("跟随主节点（默认）");
+  split_v2_populate_action_selects(DNS_PROXY_PREFIX, v || "proxy_main");
+}
+function sync_dns_proxy_node_value() {
+  var hid = document.getElementById("ss_dns_proxy_node");
+  if (!hid || !document.getElementById(DNS_PROXY_PREFIX + "_type")) return;
+  hid.value = dns_proxy_normalize_action(split_v2_collect_action(DNS_PROXY_PREFIX));
 }
 </script>
 			<table id="table_dns_legacy" style="display:none;">
@@ -17701,6 +17730,7 @@ function render_dns_upstream_rows() {
 															<div><i>2&nbsp;&nbsp;在上面给某台设备单独指定一个 Mode，它就按该 Mode 分流；选“不通过代理（直连）”则该设备完全不走代理。</i></div>
 															<div><i>3&nbsp;&nbsp;离线（没开机）的设备也能在地址栏右侧下拉里选到，方便提前配好规则。</i></div>
 															<div><i>4&nbsp;&nbsp;UDP 转发、屏蔽 QUIC、端口范围现在都在每个 Mode 里设置（「模式规则」页 → 编辑 Mode），不在这里逐设备配。</i></div>
+															<div><i>5&nbsp;&nbsp;设备按 <b>IP 地址</b>识别（不看 MAC）。请在路由器「内部网络(LAN) → DHCP 服务器 → 手动指定 IP」给这些设备绑定固定 IP，否则路由器重启后设备换了 IP，规则就对不上。手机的「私有/随机 MAC」请设为固定（否则绑定也会失效），或直接在手机上设静态 IP。</i></div>
 														</div>
 													</td></tr>
 												</tbody>

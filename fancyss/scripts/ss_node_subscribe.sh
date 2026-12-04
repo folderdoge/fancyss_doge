@@ -5276,12 +5276,6 @@ remove_all_node(){
 	# ssconf_basic_node_front 已经被上面的 for 循环删掉了，这里幂等再 remove 一次确保
 	dbus remove ssconf_basic_node_front >/dev/null 2>&1
 	fi
-	# WG 线路的经由节点同样成了悬空指针，而节点 id 会从 1 重新分配，不处理的话新导入的节点会被当成经由节点。
-	# 写 0（不存在的节点）而不是删掉：删掉会让线路悄悄改回 UDP 直连；写 0 则线路断开，日志和页面上都有提示
-	for conf3 in $(dbus list ss_wg_line_ | cut -d "=" -f1 | grep -E '^ss_wg_line_[0-9]+_via$')
-	do
-		dbus set ${conf3}=0
-	done
 	# remove group name
 	for conf1 in $(dbus list ss_online_group|awk -F"=" '{print $1}')
 	do

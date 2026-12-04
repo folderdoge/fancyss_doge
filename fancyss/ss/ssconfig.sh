@@ -41,6 +41,9 @@ SS_SPLIT_PORT_BASE="13333"
 # FORK doge.14-beta.28：AnyTLS 主节点改由 xray 统一做分流，anytls-zig 退到这个本地 socks 端口当 out_main 的上游
 #（23456 留给 xray 自己的 socks 入站，chinadns 走代理的 DNS 仍连 23456）
 FSS_ANYTLS_SOCKS_PORT="23457"
+# FORK doge.14.x DNS 代理节点：chinadns 经代理的 DNS 专用 xray socks 入站（tag dns_proxy_in）。
+# 只在设了「DNS 代理节点」(dbus ss_dns_proxy_node) 时启用；没设时 chinadns 仍连 23456，跟随主节点（与旧版一致）。
+FSS_DNS_PROXY_SOCKS_PORT="23458"
 # FORK doge.14-beta.8 启动提速：xray geosite/geoip 共享资源目录（install 已部署 .dat 到此）。
 # 内置大表规则（chnlist→geosite:cn+geoip:cn / gfwlist→geosite:gfw）改发"引用"而非内联 11 万行，
 # xray 启动只加载一次共享 .dat，免去每模式 ~3MB JSON 内联 + 每模式 awk 生成（详见 split-routing-implementation.md §6.3 D30）。
@@ -747,8 +750,8 @@ prepare_system() {
 	# 检查端口占用情况
 	# 3333 3334 23456 7913 1051 1052 1055-1070 2055 2056 1091 1092 1093
 	# alpha.17 P1-3: 在 kill_used_port 前打印占用端口的具体进程，便于诊断端口冲突
-	echo_date "准备工作：检查冲突端口占用 (3333/3334/23456/7913/1051-1093/2055-2056)..."
-	local _occupied=$(netstat -lntup 2>/dev/null | awk 'NR>2 {split($4,a,":"); p=a[length(a)]} p~/^(3333|3334|23456|7913|1051|1052|2055|2056|1091|1092|1093)$/ {print $4"→"$7}' | tr '\n' ' ')
+	echo_date "准备工作：检查冲突端口占用 (3333/3334/23456/23458/7913/1051-1093/2055-2056)..."
+	local _occupied=$(netstat -lntup 2>/dev/null | awk 'NR>2 {split($4,a,":"); p=a[length(a)]} p~/^(3333|3334|23456|23458|7913|1051|1052|2055|2056|1091|1092|1093)$/ {print $4"→"$7}' | tr '\n' ' ')
 	[ -n "${_occupied}" ] && echo_date "⚠️ 检测到目标端口已被占用: ${_occupied} 将尝试释放"
 	kill_used_port
 
@@ -1698,6 +1701,46 @@ __ensure_global_dns_fallback() {
 	esac
 }
 
+# FORK doge.14.x DNS 代理节点（dbus ss_dns_proxy_node）。编码同 Mode 动作：
+#   proxy_node:<节点id> / proxy_chain:<前置id>:<落地id> / wg:<WG线路id>；空 = 跟随主节点。
+# 只认这三种形态，其它值（空 / 直连 / 屏蔽 / 跟随主节点 / 乱码）一律按「跟随主节点」处理——经代理的 DNS 绝不能变直连。
+fss_dns_proxy_action() {
+	local act="$(dbus get ss_dns_proxy_node 2>/dev/null)"
+	case "${act}" in
+	proxy_node:[0-9]*|wg:[0-9]*|proxy_chain:[0-9]*:[0-9]*) echo "${act}" ;;
+	*) echo "" ;;
+	esac
+}
+
+# chinadns-ng proxy-server 用的 socks 端口：设了 DNS 代理节点 → 专用入站；否则 23456（跟随主节点）。
+__dns_proxy_socks_port() {
+	if [ -n "$(fss_dns_proxy_action)" ]; then
+		echo "${FSS_DNS_PROXY_SOCKS_PORT}"
+	else
+		echo "23456"
+	fi
+}
+
+# 在 xray 基线配置上加 DNS 专用 socks 入站（tag dns_proxy_in）。加在基线而不是只加在分流产物里：
+# 分流生成失败回退基线时这个入口仍在（没有对应路由规则 → 走 outbounds[0] 主节点），
+# chinadns 不会因为连不上专用端口而让经代理的 DNS 全挂。没设 DNS 代理节点时什么都不做。
+fss_dns_proxy_inject_inbound() {
+	local cfg="$1"
+	local tmp="/tmp/fss_dns_proxy_in.$$.json"
+	[ -n "$(fss_dns_proxy_action)" ] || return 0
+	[ -s "${cfg}" ] || return 1
+	if jq --argjson port "${FSS_DNS_PROXY_SOCKS_PORT}" '
+		.inbounds = ([(.inbounds // [])[] | select((.tag // "") != "dns_proxy_in")]
+			+ [{tag: "dns_proxy_in", port: $port, listen: "127.0.0.1", protocol: "socks", settings: {auth: "noauth", udp: true, ip: "127.0.0.1"}}])
+	' "${cfg}" > "${tmp}" 2>/dev/null && [ -s "${tmp}" ]; then
+		mv -f "${tmp}" "${cfg}"
+		return 0
+	fi
+	rm -f "${tmp}" >/dev/null 2>&1
+	echo_date "⚠️ DNS 代理节点：给 xray 加 DNS 专用入站失败，经代理的 DNS 本次可能无法解析（请重启插件）"
+	return 1
+}
+
 generate_chinadns_split_conf() {
 	local conf="/tmp/chinadns_ng_split.conf"
 	local CDNS_LINE=""
@@ -1715,6 +1758,8 @@ generate_chinadns_split_conf() {
 	[ -n "${_new_oversea_lines}" ] && [ "${_oversea_ok}" != "${_new_oversea_lines}" ] && echo_date "⚠️国外/可信 DNS 含 chinadns-ng 不支持的上游（仅支持 TCP/DoT，经代理；UDP 会自动转 TCP，不支持 DoH），已自动忽略无效项。"
 
 	[ -n "${_china_ok}" ] && CDNS_LINE=$(__join_split_dns_lines "${_china_ok}")
+	# FORK doge.14.x DNS 代理节点：经代理的 DNS 连哪个 socks 端口（专用入站 / 23456 跟随主节点）
+	local _dns_socks_port=$(__dns_proxy_socks_port)
 	# 国外/可信经代理：强制 TCP/DoT（UDP 经 socks5 代理不通，自动转 TCP；详见 D40）
 	_oversea_ok=$(__force_tcp_proxied_dns_lines "${_oversea_ok}")
 	[ -n "${_oversea_ok}" ] && FDNS_LINE=$(__join_split_dns_lines "${_oversea_ok}")
@@ -1736,7 +1781,7 @@ generate_chinadns_split_conf() {
 		bind-addr 127.0.0.1
 		bind-port ${SS_SPLIT_DNS_SPLIT_PORT}
 
-		proxy-server socks5://127.0.0.1:23456
+		proxy-server socks5://127.0.0.1:${_dns_socks_port}
 		# 只让 gfw 一档走代理（split 路径下未定义 black/router 这俩 user group）
 		proxy-group gfw
 		proxy-protocol tcp,tls
@@ -1858,6 +1903,7 @@ generate_chinadns_global_conf() {
 	local _new_global_b64=$(dbus get ss_split_dns_global_upstream 2>/dev/null)
 	local _new_global_lines=$(__get_split_dns_lines "${_new_global_b64}")
 	local _global_ok=$(__filter_valid_split_dns_lines "${_new_global_lines}")
+	local _dns_socks_port=$(__dns_proxy_socks_port)
 	[ -n "${_new_global_lines}" ] && [ "${_global_ok}" != "${_new_global_lines}" ] && echo_date "⚠️全局模式 DNS 含 chinadns-ng 不支持的上游（仅支持 TCP/DoT，经代理；UDP 会自动转 TCP，不支持 DoH），已自动忽略无效项。"
 	# 全局模式经代理：强制 TCP/DoT（同 split，UDP 自动转 TCP；详见 D40）
 	_global_ok=$(__force_tcp_proxied_dns_lines "${_global_ok}")
@@ -1880,7 +1926,7 @@ generate_chinadns_global_conf() {
 		bind-addr 127.0.0.1
 		bind-port ${SS_SPLIT_DNS_GLOBAL_PORT}
 
-		proxy-server socks5://127.0.0.1:23456
+		proxy-server socks5://127.0.0.1:${_dns_socks_port}
 		# global 模式：所有未匹配域名 → tag=gfw → trust-dns（走代理）
 		# 不能写 proxy-group trust——chinadns-ng 里没有 trust 这个 tag/group
 		proxy-group gfw
@@ -2293,7 +2339,7 @@ add_white_black() {
 	# {ignlist},ip: 保留 IP 段（RFC1918 / loopback / link-local / multicast / etc，必须直连）
 	# FORK doge.11: 拆 R1（保留段）与 G1（中国公共 DNS），G1 受 ss_basic_direct_chndns 开关控制
 	# 详见 doc/design/protocol-roadmap.md §7 doge.11 的 G1/R1 条目
-	local ip_lan_reserve="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 192.18.0.0/15 224.0.0.0/4 240.0.0.0/4"
+	local ip_lan_reserve="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4"
 	# FORK doge.11: 中国公共 DNS（223.5/223.6 阿里 / 114.114 / 1.2.4.8 dnspod / 117.50.* onedns / 180.76 百度 / 119.29 腾讯）
 	local ip_lan_chndns="223.5.5.5 223.6.6.6 114.114.114.114 114.114.115.115 1.2.4.8 210.2.4.8 117.50.11.11 117.50.22.22 180.76.76.76 119.29.29.29"
 	echo_date "应用ignlist（保留 IP 段）"
@@ -3947,67 +3993,27 @@ generate_xray_json_split() {
 		__split_register_outbound_tag "${dtag}"
 	done
 
-	# 2b. FORK doge.14.x WG 线路「经由节点」（详见 ss_wg_line.sh 经由节点一节 / 合同 D46）：
-	#     每条经由线路一个 UDP 入站 wgvia_<id>（127.0.0.1:14000+id，固定转发到落地上的 WG 服务端），
-	#     路由到所选节点的出站。经由主节点时直接用 out_main（主节点的完整配置，含 REALITY / 前置节点）；
-	#     其它节点按 out_node_<X> 构建，构建失败时下面 4d 改走 out_reject（不改走主节点、不漏到直连）。
-	#     列表项格式：<线路id>|<出站tag>|<落地主机:端口>
-	local wgvia_list=""
-	if type fss_wg_via_node >/dev/null 2>&1; then
-		local _vid=""
-		for _vid in $(fss_wg_line_ids); do
-			local _vnode=$(fss_wg_via_node "${_vid}")
-			[ -n "${_vnode}" ] || continue
-			local _vtarget=$(fss_wg_via_target "${_vid}")
-			if [ -z "${_vtarget}" ]; then
-				echo_date "❌ WG 线路 #${_vid}: 落地 WG 地址格式错误（应为 主机:端口），该线路不可用（流量丢弃）"
-				continue
-			fi
-			local _vtype=$(fss_get_node_field_plain "${_vnode}" type 2>/dev/null)
-			local _vtag="out_node_${_vnode}" _vbad="" _vflow="" _vnet=""
-			case "${_vtype}" in
-			3|4|5)
-				[ "${_vnode}" = "${main_node_id}" ] && _vtag="out_main"
-				# VLESS Vision 流控、VMess 主节点开 Mux 时 xray 拒绝转发 UDP 443（XTLS rejected UDP/443）
-				if [ "${_vtarget##*:}" = "443" ]; then
-					_vflow=$(fss_get_node_field_plain "${_vnode}" xray_flow 2>/dev/null)
-					# 主节点出站由 creat_vless_json 生成：无加密且（非 vless 或 encryption=none）时实际不带 flow
-					if [ "${_vtag}" = "out_main" ] && [ "$(fss_get_node_field_plain "${_vnode}" xray_network_security 2>/dev/null)" != "tls" ] && [ "$(fss_get_node_field_plain "${_vnode}" xray_network_security 2>/dev/null)" != "reality" ]; then
-						local _vprot=$(fss_get_node_field_plain "${_vnode}" xray_prot 2>/dev/null) _venc=$(fss_get_node_field_plain "${_vnode}" xray_encryption 2>/dev/null)
-						{ [ "${_vprot:-vless}" != "vless" ] || [ "${_venc:-none}" = "none" ]; } && _vflow=""
-					fi
-					case "${_vflow}" in
-					xtls-rprx-vision-udp443) : ;;
-					*vision*) _vbad="VLESS Vision 流控" ;;
-					esac
-					[ "${_vtag}" = "out_main" ] && [ "${_vtype}" = "3" ] && [ "$(fss_get_node_field_plain "${_vnode}" v2ray_mux_enable 2>/dev/null)" = "1" ] && _vbad="Mux 多路复用"
-				fi
-				if [ -n "${_vbad}" ]; then
-					echo_date "❌ WG 线路 #${_vid}: 经由节点 #${_vnode} 开了${_vbad}，不转发 UDP 443 端口，该线路不可用（流量丢弃）。请把落地 WG 端口改成 443 以外的端口"
-					_vtag="out_reject"
-				elif [ "${_vtag}" = "out_main" ]; then
-					# 主节点按完整配置连接：前置是 Hysteria2、或传输本身走 UDP（mKCP / QUIC）时外层仍是 UDP
-					case "${_vtype}" in 3) _vnet=$(fss_get_node_field_plain "${_vnode}" v2ray_network 2>/dev/null) ;; 4) _vnet=$(fss_get_node_field_plain "${_vnode}" xray_network 2>/dev/null) ;; esac
-					if [ -n "${main_front_id}" ] && [ "$(fss_get_node_field_plain "${main_front_id}" type 2>/dev/null)" = "8" ]; then
-						echo_date "⚠️ WG 线路 #${_vid}: 经由的主节点使用 Hysteria2 前置，外层仍是 UDP，绕不开线路对 UDP 的限速"
-					elif [ "${_vnet}" = "kcp" ] || [ "${_vnet}" = "quic" ]; then
-						echo_date "⚠️ WG 线路 #${_vid}: 经由的主节点传输方式是 ${_vnet}（UDP），绕不开线路对 UDP 的限速"
-					fi
-				fi
-				;;
-			'')
-				echo_date "❌ WG 线路 #${_vid}: 经由节点 #${_vnode} 不存在（可能已被删除），该线路不可用（流量丢弃）"
-				_vtag="out_reject"
-				;;
-			*)
-				# SS / Hysteria2 的 UDP 仍以 UDP 发出，绕不开 UDP 限速
-				echo_date "❌ WG 线路 #${_vid}: 经由节点 #${_vnode} 不是 VMess / VLESS / Trojan 节点，该线路不可用（流量丢弃）"
-				_vtag="out_reject"
-				;;
+	# FORK doge.14.x DNS 代理节点：chinadns 经代理的 DNS 从专用入站 dns_proxy_in 进来，交给这里选的节点。
+	# 出站与 Mode 动作共用同一套构建 / 去重 / 构建失败回退 out_main 机制。入站不在（基线注入失败）就不发规则。
+	local dns_proxy_tag=""
+	local dns_proxy_act="$(fss_dns_proxy_action)"
+	if [ -n "${dns_proxy_act}" ] && jq -e '[.inbounds[]? | select(.tag == "dns_proxy_in")] | length > 0' "${xray_json}" >/dev/null 2>&1; then
+		dns_proxy_tag=$(ss_split_action_to_tag "${dns_proxy_act}")
+		case "${dns_proxy_tag}" in
+		out_node_*|out_chain_*|out_wg_*)
+			case " ${actions_seen} " in
+			*" ${dns_proxy_tag} "*) : ;;
+			*) actions_seen="${actions_seen} ${dns_proxy_tag}" ;;
 			esac
-			case "${_vtag}" in out_node_*) __split_register_outbound_tag "${_vtag}" ;; esac
-			wgvia_list="${wgvia_list} ${_vid}|${_vtag}|${_vtarget}"
-		done
+			__split_register_outbound_tag "${dns_proxy_tag}"
+			echo_date "ℹ️ split: DNS 代理节点 = ${dns_proxy_act}（经代理的 DNS 走 ${dns_proxy_tag}）"
+			;;
+		*)
+			# WG 线路已删除时 ss_split_action_to_tag 给 out_reject；DNS 不能黑洞，退回主节点
+			echo_date "⚠️ split: DNS 代理节点 ${dns_proxy_act} 已不存在，经代理的 DNS 改走主节点"
+			dns_proxy_tag="out_main"
+			;;
+		esac
 	fi
 
 	# 3. 用 jq 重写 inbounds + outbounds + routing
@@ -4048,16 +4054,6 @@ EOF
 		active_mode_ports="${active_mode_ports} ${mi}:${mid}:${port}"
 		m_index=$((m_index + 1))
 	done
-	# FORK doge.14.x WG 经由节点入站：只听本机，不嗅探（内容是 WG 密文）
-	local _wv=""
-	for _wv in ${wgvia_list}; do
-		local _wv_id="${_wv%%|*}"
-		local _wv_target="${_wv##*|}"
-		if [ "${sniff_first}" = "1" ]; then sniff_first=0; else sniff_blocks="${sniff_blocks},"; fi
-		sniff_blocks="${sniff_blocks}$(jq -n -c --arg tag "wgvia_${_wv_id}" --argjson port "$(fss_wg_via_port "${_wv_id}")" \
-			--arg addr "${_wv_target%:*}" --argjson dport "${_wv_target##*:}" \
-			'{tag: $tag, listen: "127.0.0.1", port: $port, protocol: "dokodemo-door", settings: {address: $addr, port: $dport, network: "udp"}}')"
-	done
 	sniff_blocks="${sniff_blocks}]"
 
 	# 3b. outbounds 去重：保留基线 outbounds[0] 作为 out_main；追加 direct / reject
@@ -4081,11 +4077,10 @@ EOF
 		printf '%s' "${rule_json}" >> "${routing_rules_file}"
 	}
 
-	# FORK doge.14.x WG 经由节点：入站 wgvia_<id> 全部交给所选节点
-	for _wv in ${wgvia_list}; do
-		local _wv_rest="${_wv#*|}"
-		__split_emit_rule "$(jq -n -c --arg tag "wgvia_${_wv%%|*}" --arg ob "${_wv_rest%%|*}" '{type: "field", inboundTag: [$tag], outboundTag: $ob}')"
-	done
+	# FORK doge.14.x DNS 代理节点：DNS 专用入站整体交给 DNS 代理节点（只有这一条规则引用 dns_proxy_in）
+	if [ -n "${dns_proxy_tag}" ]; then
+		__split_emit_rule "$(jq -n --arg ob "${dns_proxy_tag}" '{type: "field", inboundTag: ["dns_proxy_in"], outboundTag: $ob}')"
+	fi
 
 	# 每个 active Mode 一组规则
 	for mi in ${active_indices}; do
@@ -4379,16 +4374,7 @@ EOF
 		local _fb_tmp="/tmp/fss_split_routing_fb.$$.json"
 		# 构造 jq 的 fallback set
 		local _fb_jq_args=""
-		# WG 经由入站例外：改走主节点只会连到别的落地，直接 out_reject（流量丢弃、不漏到直连）
-		local _fb_jq_filter='map(if (.outboundTag as $t | $fbset | index($t)) then (if ((.inboundTag // [])[0] // "" | startswith("wgvia_")) then .outboundTag = "out_reject" else .outboundTag = "out_main" end) else . end)'
-		for _wv in ${wgvia_list}; do
-			_wv_rest="${_wv#*|}"
-			case " ${fallback_tags} " in
-			*" ${_wv_rest%%|*} "*)
-				echo_date "❌ WG 线路 #${_wv%%|*}: 经由节点出站生成失败，该线路不可用（流量丢弃）。非主节点只支持 tcp/ws/grpc 传输、none/tls 加密，不支持 REALITY / 自定义 JSON；可把该节点设为主节点后再用"
-				;;
-			esac
-		done
+		local _fb_jq_filter='map(if (.outboundTag as $t | $fbset | index($t)) then .outboundTag = "out_main" else . end)'
 		local _fb_set_json="["
 		local _fb_first=1
 		local _ft=""
@@ -4418,7 +4404,7 @@ EOF
 	           # 导致 chinadns-ng 的 trust-dns 第一个上游 udp://127.0.0.1#1055
 	           # 拿不到响应 → LAN 客户端 DNS 全超时（alpha.8 实地踩到）。
 	           .inbounds = (
-	             [ .inbounds[] | select(.protocol != "dokodemo-door" or ((.tag // "") | (startswith("mode_") or startswith("wgvia_")) | not)) ]
+	             [ .inbounds[] | select(.protocol != "dokodemo-door" or ((.tag // "") | startswith("mode_") | not)) ]
 	             + $sniff
 	           )
 	           # 给主 outbound (originally outbounds[0]) 改 tag 为 out_main
@@ -4522,6 +4508,8 @@ start_xray_split_core() {
 		mkdir -p /koolshare/ss/rules_user 2>/dev/null
 		chmod 755 /koolshare/ss/rules_user 2>/dev/null
 	fi
+	# FORK doge.14.x DNS 代理节点：先在基线上加 DNS 专用入站（见 fss_dns_proxy_inject_inbound 注释）
+	fss_dns_proxy_inject_inbound /koolshare/ss/xray.json
 	if ! generate_xray_json_split; then
 		echo_date "⚠️ split: 新生成器失败，回退到基线 xray.json + 旧链式注入。"
 	fi
@@ -5483,31 +5471,36 @@ get_acl_quic_flag() {
 }
 
 get_acl_source_rule4() {
+	# FORK doge.14-beta.29: 访问控制只按 IP / 网段匹配（-s），不再解析/使用 MAC。
+	# 原因见 ss_base.sh::get_acl_rule_indexes 上方注释（ARP 学 MAC 会把别的设备锁进规则）。
 	local acl="$1"
 	local ipaddr=""
-	local acl_mac=""
 	eval ipaddr=\$ss_acl_ip_${acl}
-	if acl_is_cidr_rule "${ipaddr}"; then
-		echo "$(factor "${ipaddr}" "-s")"
-		return 0
-	fi
-	acl_mac=$(resolve_acl_mac "${acl}")
-	if [ -n "${acl_mac}" ]; then
-		echo "-m mac --mac-source ${acl_mac}"
-	else
-		echo "$(factor "${ipaddr}" "-s")"
-	fi
+	echo "$(factor "${ipaddr}" "-s")"
 }
 
 get_acl_source_rule6() {
-	local acl="$1"
-	local ipaddr=""
-	local acl_mac=""
-	eval ipaddr=\$ss_acl_ip_${acl}
-	acl_is_cidr_rule "${ipaddr}" && return 1
-	acl_mac=$(resolve_acl_mac "${acl}")
-	[ -n "${acl_mac}" ] || return 1
-	echo "-m mac --mac-source ${acl_mac}"
+	# FORK doge.14-beta.29: IPv6 逐设备规则原本靠 MAC 识别；改为按 IP 后不再支持（仅被已退役的
+	# 老 _start_iptables / _start_ipv6_iptables 路径调用，分流路径不用）。
+	return 1
+}
+
+# FORK doge.14-beta.29: 按 IP 匹配的前提是设备 IP 固定。若该 IP 落在路由器 DHCP 自动分配范围内、
+# 又没在「手动指定 IP」里绑定，路由器重启后（租约表在 tmpfs 会清空）设备可能拿到别的 IP，规则就对不上。
+# 只用于启动日志提醒，不影响规则下发。输出空 = 无需提醒。
+__acl_ip_fixed_warn() {
+	local ip="$1"
+	acl_is_cidr_rule "${ip}" && return 0
+	[ "$(nvram get dhcp_enable_x 2>/dev/null)" = "1" ] || return 0
+	local d_start="$(nvram get dhcp_start 2>/dev/null)"
+	local d_end="$(nvram get dhcp_end 2>/dev/null)"
+	[ -n "${d_start}" ] && [ -n "${d_end}" ] || return 0
+	awk -v ip="${ip}" -v s="${d_start}" -v e="${d_end}" 'function n(x,  p){split(x,p,".");return ((p[1]*256+p[2])*256+p[3])*256+p[4]} BEGIN{exit !(n(ip)>=n(s) && n(ip)<=n(e))}' || return 0
+	if [ "$(nvram get dhcp_static_x 2>/dev/null)" = "1" ]; then
+		{ nvram get dhcp_staticlist 2>/dev/null; cat /jffs/nvram/dhcp_staticlist 2>/dev/null; } | tr -d '\r\n' | \
+			awk -v ip="${ip}" 'BEGIN{RS="<"} {split($0,f,">"); if (f[2]==ip) found=1} END{exit !found}' && return 0
+	fi
+	echo "⚠️ 此 IP 在 DHCP 自动分配范围内且未绑定，路由器重启后设备可能换 IP → 规则对不上；请到「内部网络(LAN) → DHCP 服务器 → 手动指定 IP」给该设备绑定"
 }
 
 apply_acl_udp_rule() {
@@ -6001,9 +5994,10 @@ creat_ipset_split() {
 		echo "create ignlist_minimal6 nethash family inet6 -exist"
 		echo "flush ignlist_minimal6"
 		# RFC1918 / loopback / link-local / multicast / reserved
-		# 沿用 ssconfig.sh:3249 ip_lan_reserve 数据
+		# 与 add_white_black 的 ip_lan_reserve 同一份数据（doge.14-beta.28 修上游笔误 192.18.0.0/15 → 198.18.0.0/15：
+		# 前者是公网段、被误放行永远不进代理，后者才是保留的测试段，也是 Clash / sing-box 的 FakeIP 段）
 		for ip in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
-		          172.16.0.0/12 192.168.0.0/16 192.18.0.0/15 224.0.0.0/4 240.0.0.0/4
+		          172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4
 		do
 			echo "add ignlist_minimal ${ip}"
 		done
@@ -6220,8 +6214,8 @@ load_iptables_split() {
 	# FORK doge.14-beta.6 修：旧版枚举 ss_acl_num / ss_acl_enable_<i> 是从未被前端写入的
 	# 死 key（全仓库只读不写）→ acl_count 恒空 → 整个 per-user 循环空跑，所有访问控制
 	# 设备落到默认 Mode（访问控制功能形同虚设）。改用与旧 ACL 路径一致的
-	# get_acl_rule_indexes + get_acl_source_rule4：单 IP 设备解析成 -m mac --mac-source，
-	# CIDR / 解析不到 MAC 的设备回退成 -s <ip>。
+	# get_acl_rule_indexes + get_acl_source_rule4。doge.14-beta.29 起一律按 IP / 网段（-s）匹配，
+	# 不再用 MAC（见 get_acl_source_rule4 注释）。
 	local acl_nu=$(get_acl_rule_indexes)
 	local _acl_total=0
 	local _acl_active=0
@@ -6234,6 +6228,11 @@ load_iptables_split() {
 		local source_rule=$(get_acl_source_rule4 "${a}")
 		[ -z "${source_rule}" ] && continue
 		_acl_active=$((_acl_active + 1))
+		local _acl_ip_log="$(eval echo \$ss_acl_ip_${a})"
+		local _acl_name_log="$(eval echo \$ss_acl_name_${a})"
+		echo_date "    设备 ${_acl_ip_log}（${_acl_name_log:-未命名}）→ Mode ${user_mode}$([ "${user_mode}" = "0" ] && echo '（直连）')"
+		local _acl_warn_log="$(__acl_ip_fixed_warn "${_acl_ip_log}")"
+		[ -n "${_acl_warn_log}" ] && echo_date "      ${_acl_warn_log}"
 		if [ "${user_mode}" = "0" ]; then
 			# 不通过代理（直连）
 			append_if_not_exists mangle -A SHADOWSOCKS ${source_rule} -j RETURN
@@ -7400,7 +7399,7 @@ apply_ss() {
 	echo_date ======================= 梅林固件 - 【科学上网】 ========================
 	echo_date
 	# alpha.17 P1-1: 启动时打印运行参数总览（用户最高优先级运维体验改进）
-	echo_date "运行参数: enable=${ss_basic_enable} mode=${ss_basic_mode}(type=${ss_basic_type}) node=${ssconf_basic_node} front=${ssconf_basic_node_front:-(无)}"
+	echo_date "运行参数: enable=${ss_basic_enable} mode=${ss_basic_mode}(type=${ss_basic_type}) node=${ssconf_basic_node} front=${ssconf_basic_node_front:-(无)} dns_proxy=$(fss_dns_proxy_action | grep . || echo 跟随主节点)"
 	if [ "${ss_basic_status}" == "1" ];then
 		echo_date ------------------------- 关闭【科学上网】 -----------------------------
 		ss_pre_stop
@@ -7493,7 +7492,7 @@ apply_ss() {
 	# 分流路径诊断：xray inbound TPROXY 端口是否真在 listen，
 	# 方便实机定位 "iptables TPROXY 计数有但客户端不通"。
 	sleep 1
-	local _split_listen=$(netstat -lntup 2>/dev/null | grep -E "[: ](13333|13334|13335|13336|23456)\b" | head -10)
+	local _split_listen=$(netstat -lntup 2>/dev/null | grep -E "[: ](13333|13334|13335|13336|23456|23458)\b" | head -10)
 	if [ -n "${_split_listen}" ]; then
 		echo_date "🔎 split 诊断: xray 监听端口 ↓"
 		echo "${_split_listen}" | while IFS= read -r _line; do echo_date "    ${_line}"; done
