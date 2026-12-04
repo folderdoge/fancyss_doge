@@ -940,7 +940,7 @@ migrate_split_routing_v3() {
 
 **验证**：静态检查（`sh -n` 全部脚本、asp 内联 JS 逐块 `node --check`）+ 子代理代码审查；测试机 51.1 确认内核 WireGuard / TCPMSS / MARK xmark / iptables `-g` / `ip rule fwmark/mask pref` / blackhole 路由 / dnsmasq ipset 编译选项均可用。**端到端真机（WG 服务端）待用户环境验收**。
 
-**状态**：⏳ doge.14-beta.25 构建交付用户实测 → 用户反馈 WG 上传慢 → beta.26 修 flow cache（测试环境 iperf3 实测见上）。
+**状态**：✅ doge.14-beta.25 构建交付用户实测 → 用户反馈 WG 上传慢 → beta.26 修 flow cache（测试环境 iperf3 实测见上）→ 随 doge.14-beta.29 公开发版（2026-12-05）。
 
 #### D46: WG 线路「经由节点」——WG 包进 VMess/VLESS/Trojan 节点的 TCP 连接，绕开线路对 UDP 的限速（doge.14-beta.27，beta.28 已移除，由 D47 udp2raw 取代）
 
@@ -1001,7 +1001,7 @@ migrate_split_routing_v3() {
 
 **连带修复：放行段笔误**（上游带来的）：`creat_ipset_split` 的 `ignlist_minimal`（分流链头直接 RETURN 的保留段）和 `add_white_black` 的 `ip_lan_reserve` 都把 `198.18.0.0/15` 写成了 `192.18.0.0/15`。后果：公网 192.18.0.0~192.19.255.255 永远不进代理；真正的保留段 198.18.0.0/15（测试网段，也是 Clash / sing-box 的 FakeIP 段）反而会被送进代理。两处都改成 `198.18.0.0/15`（`ip_lan_reserve` 只被已无人调用的 `_start_iptables` 使用，一并改保持一致）。实测 `ipset test ignlist_minimal`：198.18.1.1 / 198.19.0.1 放行，192.18.1.1 / 192.19.255.1 不放行。测试环境原来隧道内的测试目标 198.19.0.1 因此会被直接放走，已改用 `203.0.113.1:5203`（规则 100 内容改为 `203.0.113.0/24`）。
 
-**状态**：⏳ doge.14-beta.28 构建，交付用户（付费定制）实测。CLAUDE.md #39⑧⑨。
+**状态**：✅ doge.14-beta.28 构建交付用户（付费定制）实测 → 随 doge.14-beta.29 公开发版（2026-12-05）。CLAUDE.md #39⑧⑨。
 
 #### D48: 访问控制（按设备分配 Mode）改为只按 IP 匹配——修「路由器重启后没连上的设备分流策略丢失」（doge.14-beta.29）
 
@@ -1020,7 +1020,7 @@ migrate_split_routing_v3() {
 - 函数级：已存 MAC 的行生成 `-s 192.168.51.151`；source 新 `ss_base.sh` 后 `ss_acl_mac_2` 被清；DHCP 提醒：池内未绑定 `.150` 提示、池外 `.50` / 网段 / 非本网段不提示、模拟 `dhcp_static_x=1` + 绑定列表时已绑定的不提示。
 - 整包（beta.29 `fancyss_hnd_full.tar.gz` 安装）：加一行 `192.168.51.2 → Mode 0（直连）`，并故意塞一个假 MAC `aa:bb:cc:dd:ee:ff`（模拟旧版锁错 MAC；旧代码会生成永远不命中的 `-m mac --mac-source` 规则）。restart 后假 MAC 被清、规则为 `-A SHADOWSOCKS -s 192.168.51.2/32 -j RETURN`、计数器增长；日志 `设备 192.168.51.2（e2e_ubuntu）→ Mode 0（直连）`、`已激活 ACL 行: 1/1`（.2 在 DHCP 池 101~254 外，不提醒）；51.2 出口 IP 从代理节点变为直连，删行重启后恢复代理。直连设备不做 DNS 重定向 DNAT 是原有设计（`user_mode=0` 跳过）。
 
-**状态**：⏳ 随 doge.14-beta.29 构建（已装 51.1 实测通过），未提交、未发版。CLAUDE.md #40。
+**状态**：✅ 随 doge.14-beta.29 发版（2026-12-05，51.1 整包实测通过）。CLAUDE.md #40。
 
 #### D49: DNS 设定新增「DNS 代理节点」——经代理的 DNS 可以不走主节点（doge.14-beta.29）
 
@@ -1043,7 +1043,7 @@ migrate_split_routing_v3() {
 - 不存在的节点 `proxy_node:99` → 构建失败回退 `out_main`、解析正常；不存在的 WG 线路 `wg:7` → 规则 `out_main`、解析正常。清空后恢复 23456。
 - 页面：打包后脚本块 0 语法错误；node 下跑取值规整与删节点改写逻辑全部符合预期。**浏览器里的实际界面未验**（测试路由器网页需要登录）。
 
-**状态**：⏳ 随 doge.14-beta.29 构建。CLAUDE.md #41。
+**状态**：✅ 随 doge.14-beta.29 发版（2026-12-05；网页界面未在浏览器实测）。CLAUDE.md #41。
 
 ### 6.4 实施期约定的回溯修订
 
